@@ -89,6 +89,27 @@ def test_runner_identity_is_bound_at_application_startup(
         ).fetchone() == (workspace_id, runner_id)
 
 
+def test_startup_binding_failure_cleans_up_the_global_state_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from app.workflow_api import WorkflowRegistry
+
+    state_store = LocalStore(tmp_path / "runner-state.sqlite3")
+    state_store.bind_runner_identity("1" * 32, "2" * 32)
+    workflow_registry = WorkflowRegistry(tmp_path / "runner-workflows.sqlite3")
+    monkeypatch.setenv("SUPPORT_WORKSPACE_ID", "3" * 32)
+    monkeypatch.setenv("SUPPORT_RUNNER_ID", "4" * 32)
+    monkeypatch.setattr(main, "configured_store", lambda: state_store)
+    monkeypatch.setattr(main, "configured_workflow_registry", lambda: workflow_registry)
+
+    with pytest.raises(RuntimeError, match="another workspace runner"), TestClient(
+        main.app
+    ):
+        pass
+
+    assert main.STATE_STORE is None
+
+
 def test_configured_environment_file_uses_persistent_override(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
