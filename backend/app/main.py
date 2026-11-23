@@ -49,6 +49,7 @@ from .knowledge import (
     knowledge_status,
 )
 from .providers import ProviderConfig, ProviderError, model_destination_scope
+from .runner_identity import RunnerIdentity
 from .schemas import (
     CaseRecord,
     DecisionRequest,
@@ -640,6 +641,14 @@ async def lifespan(_: FastAPI):
     global STATE_STORE
     _validate_private_local_mode()
     STATE_STORE = configured_store()
+    runner_identity = RunnerIdentity.from_env()
+    if runner_identity is not None:
+        STATE_STORE.bind_runner_identity(
+            runner_identity.workspace_id, runner_identity.runner_id
+        )
+        configured_workflow_registry().bind_runner_identity(
+            runner_identity.workspace_id, runner_identity.runner_id
+        )
     CASES.update(STATE_STORE.load_cases())
     RUNS.update(STATE_STORE.load_runs())
     _restore_monitor_checkpoint(STATE_STORE.load_monitor_state())
