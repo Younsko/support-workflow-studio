@@ -167,6 +167,13 @@ class PostgresControlPlaneStore:
             ) from exc
         return psycopg.connect(self.dsn, row_factory=dict_row)
 
+    @staticmethod
+    def _jsonb(value):
+        """Adapt JSON values without importing the optional driver at module load."""
+        from psycopg.types.json import Jsonb
+
+        return Jsonb(value)
+
     def _initialize_schema(self) -> None:
         migrations = {
             1: (
@@ -892,6 +899,10 @@ class PostgresControlPlaneStore:
             ).fetchone()
             if target is None:
                 raise WorkspaceNotFound(workspace_id)
+            if target["role"] in {"Owner", "Admin"} and actor_role != "Owner":
+                raise MembershipDenied(
+                    "Only an owner can change an owner or admin role."
+                )
             if target["role"] == "Owner" and role != "Owner":
                 owners = connection.execute(
                     "SELECT COUNT(*) AS count FROM cp_memberships WHERE workspace_id=%s AND role='Owner'",
@@ -901,10 +912,6 @@ class PostgresControlPlaneStore:
                     raise WorkspaceConflict(
                         "A workspace must retain at least one owner."
                     )
-            if target["role"] in {"Owner", "Admin"} and actor_role != "Owner":
-                raise MembershipDenied(
-                    "Only an owner can change an owner or admin role."
-                )
             connection.execute(
                 "UPDATE cp_memberships SET role=%s, authz_generation=gen_random_uuid()::text WHERE workspace_id=%s AND subject=%s",
                 (role, workspace_id, target_subject),

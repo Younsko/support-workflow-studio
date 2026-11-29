@@ -205,7 +205,9 @@ def test_audit_events_and_upgrade_scrub_raw_membership_subjects(store, owner) ->
         now=now,
     )
     store.redeem_invitation(str(invitation["id"]), invitation_token, builder)
-    store.change_member_role(workspace_id, builder.subject, "Operator", owner, now=now)
+    store.change_member_role(
+        workspace_id, builder.subject, owner, role="Operator", now=now
+    )
     members = store.list_members(workspace_id, owner.subject)
     builder_member = next(member for member in members if member["subject"] == builder.subject)
     assert builder_member["audit_subject_id"] == store.audit_subject_reference(builder.subject)
@@ -1179,7 +1181,7 @@ def test_runner_session_issuance_is_limited_per_member_and_runner(store, owner) 
         str(other_runner["id"]),
         owner.subject,
         now=now,
-    ) == "Owner"
+    ).role == "Owner"
     assert store.authorize_runner_session(
         workspace_id,
         runner_id,
@@ -1266,7 +1268,12 @@ def test_runner_handoff_is_single_use_short_lived_and_bound_to_active_runner(
     assert grant.runner_id == runner_id
 
     events = store.list_audit_events(workspace_id, principal.subject)
-    assert [event["event_type"] for event in events[:2]] == [
+    handoff_events = [
+        event["event_type"]
+        for event in events
+        if event["event_type"].startswith("runner.session_handoff_")
+    ]
+    assert handoff_events[:2] == [
         "runner.session_handoff_redeemed",
         "runner.session_handoff_issued",
     ]

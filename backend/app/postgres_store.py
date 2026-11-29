@@ -437,7 +437,9 @@ class PostgresStore:
             ("monitor_state", "monitor_state_pkey"),
             ("ticket_reply_claims", "ticket_reply_claims_pkey"),
             ("auto_triage_claims", "auto_triage_claims_pkey"),
+            ("auto_triage_claims", "auto_triage_workspace_case_key"),
             ("monitor_cycle_claims", "monitor_cycle_claims_pkey"),
+            ("monitor_cycle_claims", "monitor_cycle_workspace_id_key"),
         )
         for table, constraint in constraints:
             connection.execute(
@@ -845,18 +847,18 @@ class PostgresStore:
                 "SELECT run_id FROM ticket_reply_claims WHERE workspace_id=%s AND state='attempting'",
             ):
                 protected_run_ids.update(
-                    str(row[0])
+                    str(row["run_id"])
                     for row in connection.execute(query, (self.workspace_id,)).fetchall()
                 )
             active_case_ids = {
-                str(row[0])
+                str(row["case_id"])
                 for row in connection.execute(
                     "SELECT case_id FROM auto_triage_claims WHERE workspace_id=%s AND state IN ('running','pending')",
                     (self.workspace_id,),
                 ).fetchall()
             }
             audited_case_ids = {
-                str(row[0])
+                str(row["case_id"])
                 for row in connection.execute(
                     "SELECT DISTINCT case_id FROM run_events WHERE workspace_id=%s",
                     (self.workspace_id,),
