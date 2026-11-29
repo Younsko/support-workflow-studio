@@ -228,6 +228,7 @@ jobs:
             --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
             --cap-drop=ALL --security-opt=no-new-privileges \
             --env SUPPORT_CONTROL_PLANE_DATABASE_URL="$control_plane_test_url" \
+            --env CONTROL_PLANE_AUDIT_HASH_KEY=ci-only-test-key-not-for-production-use-000000000000 \
             support-control-plane:ci
           python - <<'PY'
           import time
