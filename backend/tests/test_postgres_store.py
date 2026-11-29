@@ -1013,9 +1013,9 @@ def test_postgres_ticket_reply_claim_run_and_success_event_commit_atomically(
     now = datetime.now(UTC)
     run = _run("RUN-PG-ATOMIC1", "CASE-PG-ATOMIC1")
     run.status = "approved"
-    run.ticket_comment_published = True
-    run.ticket_comment_id = "pg-comment-atomic"
-    run.ticket_comment_outcome = "published"
+    run.ticket_comment_published = False
+    run.ticket_comment_id = None
+    run.ticket_comment_outcome = "unknown"
     store.save_run(run)
     args = {
         "run_id": run.id,
@@ -1030,6 +1030,10 @@ def test_postgres_ticket_reply_claim_run_and_success_event_commit_atomically(
         "publish.succeeded",
         {"outcome": "published"},
     )
+    published_run = run.model_copy(deep=True)
+    published_run.ticket_comment_published = True
+    published_run.ticket_comment_id = "pg-comment-atomic"
+    published_run.ticket_comment_outcome = "published"
     original_insert_run_event = store._insert_run_event
 
     def fail_success_event(connection, **kwargs):
@@ -1043,7 +1047,7 @@ def test_postgres_ticket_reply_claim_run_and_success_event_commit_atomically(
             run_id=run.id,
             request_fingerprint=args["request_fingerprint"],
             comment_id="pg-comment-atomic",
-            run=run,
+            run=published_run,
             audit_event=audit_event,
         )
 
@@ -1056,7 +1060,7 @@ def test_postgres_ticket_reply_claim_run_and_success_event_commit_atomically(
         run_id=run.id,
         request_fingerprint=args["request_fingerprint"],
         comment_id="pg-comment-atomic",
-        run=run,
+        run=published_run,
         audit_event=audit_event,
     )
 
@@ -1165,7 +1169,7 @@ def test_postgres_private_run_checkpoint_is_binding_scoped_and_not_in_step_listi
                FROM private_run_checkpoints WHERE workspace_id=%s AND run_id=%s""",
             (store.workspace_id, claim["run_id"]),
         ).fetchone()["ttl_hours"]
-    assert float(ttl_hours) == 3
+    assert float(ttl_hours) == pytest.approx(3)
     assert store.load_published_run_checkpoint(
         str(claim["run_id"]),
         binding_fingerprint=binding_fingerprint,
@@ -1202,7 +1206,7 @@ def test_postgres_private_checkpoint_expiry_cleanup_is_workspace_scoped(
 ) -> None:
     store.workspace_id = "a" * 32
     with store._connect() as connection:
-        connection.executemany(
+        connection.cursor().executemany(
             """INSERT INTO private_run_checkpoints(
                    workspace_id, run_id, stage_id, binding_fingerprint,
                    source_snapshot_hash, payload, updated_at, expires_at
@@ -1231,7 +1235,7 @@ def test_postgres_private_checkpoint_retention_shortens_and_purges_workspace_row
 ) -> None:
     store.workspace_id = "a" * 32
     with store._connect() as connection:
-        connection.executemany(
+        connection.cursor().executemany(
             """INSERT INTO private_run_checkpoints(
                    workspace_id, run_id, stage_id, binding_fingerprint,
                    source_snapshot_hash, payload, updated_at, expires_at

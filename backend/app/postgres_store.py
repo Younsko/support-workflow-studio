@@ -315,8 +315,8 @@ class PostgresStore:
                            ), 0),
                            COALESCE((
                              SELECT CASE
-                               WHEN run.payload->>'model_calls' ~ '^[0-9]+$'
-                               THEN LEAST((run.payload->>'model_calls')::INTEGER, 40)
+                               WHEN saved_run.payload->>'model_calls' ~ '^[0-9]+$'
+                               THEN LEAST((saved_run.payload->>'model_calls')::INTEGER, 40)
                                ELSE 0
                              END
                              FROM runs AS saved_run

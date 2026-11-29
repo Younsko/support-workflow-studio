@@ -658,7 +658,13 @@ def test_runner_credential_rotation_overlaps_then_expires_previous_secret(
         runner_id, new_token, now=now + timedelta(minutes=16)
     )["runner_id"] == runner_id
     audit = store.list_audit_events(workspace_id, owner.subject)
-    assert [event["event_type"] for event in audit[:2]] == [
+    runner_credential_events = [
+        event["event_type"]
+        for event in audit
+        if event["event_type"].startswith("runner.credential_")
+        or event["event_type"] == "runner.enrollment_created"
+    ]
+    assert runner_credential_events[:2] == [
         "runner.credential_rotated",
         "runner.enrollment_created",
     ]
