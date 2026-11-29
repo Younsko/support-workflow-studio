@@ -6,9 +6,6 @@ from time import time
 
 import httpx
 import pytest
-from fastapi import HTTPException
-from fastapi.testclient import TestClient
-
 from app import main, runner_auth
 from app.control_plane.session_tokens import SessionTokenInvalid
 from app.control_plane.store import _RUNNER_ACTION_ROLES
@@ -21,6 +18,8 @@ from app.runner_auth import (
 from app.schemas import CaseRecord, WorkflowResult
 from app.store import LocalStore
 from app.workflow_api import WorkflowRegistry
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 _ALL_EXPECTED_ROLES = frozenset(
     {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}

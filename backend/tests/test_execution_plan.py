@@ -5,8 +5,6 @@ import hashlib
 from itertools import pairwise
 
 import pytest
-from fastapi import HTTPException
-
 from app import execution_plan
 from app.execution_plan import ExecutionPlanError, compile_published_workflow
 from app.providers import ProviderConfig
@@ -19,6 +17,7 @@ from app.workflow_definitions import (
     WorkflowNode,
     publish_workflow,
 )
+from fastapi import HTTPException
 
 NODE_TYPES = (
     "ticket.trigger",

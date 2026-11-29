@@ -4,8 +4,6 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
-
 from app.workflow_api import WorkflowRegistry
 from app.workflow_definitions import (
     WorkflowConnection,
@@ -13,6 +11,7 @@ from app.workflow_definitions import (
     WorkflowNode,
     validate_workflow,
 )
+from fastapi.testclient import TestClient
 
 
 def draft() -> WorkflowDefinition:
