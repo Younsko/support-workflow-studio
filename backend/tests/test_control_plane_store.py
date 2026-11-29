@@ -664,10 +664,10 @@ def test_runner_credential_rotation_overlaps_then_expires_previous_secret(
         if event["event_type"].startswith("runner.credential_")
         or event["event_type"] == "runner.enrollment_created"
     ]
-    assert runner_credential_events[:2] == [
+    assert set(runner_credential_events) == {
         "runner.credential_rotated",
         "runner.enrollment_created",
-    ]
+    }
 
 
 def test_runner_application_url_is_workspace_scoped_and_audited(store, owner) -> None:

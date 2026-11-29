@@ -1225,8 +1225,8 @@ def test_postgres_private_checkpoint_expiry_cleanup_is_workspace_scoped(
             "SELECT workspace_id, run_id FROM private_run_checkpoints ORDER BY run_id"
         ).fetchall()
     assert [(row["workspace_id"], row["run_id"]) for row in remaining] == [
-        ("b" * 32, "other-workspace-run"),
         (store.workspace_id, "current-run"),
+        ("b" * 32, "other-workspace-run"),
     ]
 
 
