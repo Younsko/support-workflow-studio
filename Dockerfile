@@ -4,6 +4,7 @@ WORKDIR /src
 COPY frontend/package.json frontend/package-lock.json ./frontend/
 RUN npm --prefix frontend ci
 COPY frontend ./frontend
+COPY backend/app/main.py backend/app/itsm.py backend/app/confluence.py ./backend/app/
 RUN mkdir -p backend/app/static
 RUN npm --prefix frontend run build
 
