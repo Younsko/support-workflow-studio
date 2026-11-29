@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+
 from app.workflow_definitions import (
     WorkflowConnection,
     WorkflowDefinition,
+    WorkflowNode,
     publish_workflow,
     validate_workflow,
 )
@@ -91,6 +93,112 @@ def test_duplicate_node_id_is_reported() -> None:
     assert "duplicate_node_id" in {issue.code for issue in validate_workflow(workflow)}
 
 
+def test_complete_support_level_agent_routing_is_valid_and_requires_every_route() -> None:
+    workflow = valid_workflow()
+    nodes = [node for node in workflow.nodes if node.type != "ai.agent"]
+    agents = [
+        {
+            "id": f"agent-{level.lower().replace('+', 'plus')}",
+            "type": "ai.agent",
+            "name": f"{level} support agent",
+            "config": {
+                "role": f"{level} support specialist",
+                "instructions": f"Draft a bounded {level} response from approved guidance.",
+                "model_ref": "local-model",
+                "allowed_tools": ["knowledge.search"],
+            },
+        }
+        for level in ("N1", "N2", "N3", "N3+")
+    ]
+    connections = [
+        WorkflowConnection(id="e1", source="trigger", target="normalize"),
+        WorkflowConnection(id="e2", source="normalize", target="knowledge"),
+    ]
+    for level, agent in zip(("N1", "N2", "N3", "N3+"), agents, strict=True):
+        connections.extend(
+            [
+                WorkflowConnection(
+                    id=f"route-{level}",
+                    source="knowledge",
+                    target=agent["id"],
+                    condition=f"support_level:{level}",
+                ),
+                WorkflowConnection(
+                    id=f"join-{level}",
+                    source=agent["id"],
+                    target="verify",
+                ),
+            ]
+        )
+    connections.extend(
+        [
+            WorkflowConnection(id="e3", source="verify", target="approve"),
+            WorkflowConnection(id="e4", source="approve", target="publish"),
+        ]
+    )
+    routed = workflow.model_copy(
+        update={
+            "nodes": [*nodes, *[WorkflowNode.model_validate(agent) for agent in agents]],
+            "connections": connections,
+        }
+    )
+
+    assert validate_workflow(routed) == []
+    incomplete = routed.model_copy(
+        update={
+            "connections": [
+                edge for edge in routed.connections if edge.condition != "support_level:N3+"
+            ]
+        }
+    )
+    assert "incomplete_support_routing" in {
+        issue.code for issue in validate_workflow(incomplete)
+    }
+
+
+def test_support_level_condition_is_rejected_on_non_routing_edges() -> None:
+    workflow = valid_workflow()
+    edges = list(workflow.connections)
+    edges[0] = edges[0].model_copy(update={"condition": "support_level:N1"})
+
+    assert "invalid_support_routing" in {
+        issue.code for issue in validate_workflow(workflow.model_copy(update={"connections": edges}))
+    }
+
+
+def test_synthetic_ticket_binding_is_limited_to_simulated_publication() -> None:
+    definition = valid_workflow()
+    nodes = list(definition.nodes)
+    nodes[0] = nodes[0].model_copy(
+        update={"config": {"connection_ref": "synthetic-ticket-source"}}
+    )
+    nodes[2] = nodes[2].model_copy(
+        update={"config": {"source_ref": "synthetic-approved-knowledge"}}
+    )
+    nodes[6] = nodes[6].model_copy(
+        update={
+            "config": {
+                "connection_ref": "synthetic-ticket-source",
+                "operation": "simulate_only",
+            }
+        }
+    )
+    definition = definition.model_copy(update={"nodes": nodes})
+
+    assert validate_workflow(definition) == []
+
+    nodes[6] = nodes[6].model_copy(
+        update={
+            "config": {
+                "connection_ref": "synthetic-ticket-source",
+                "operation": "public_reply",
+            }
+        }
+    )
+    issues = validate_workflow(definition.model_copy(update={"nodes": nodes}))
+    assert "unsafe_publish_operation" in {issue.code for issue in issues}
+
+
 def test_dangling_connection_is_reported() -> None:
     workflow = valid_workflow()
     connection = workflow.connections[0].model_copy(
@@ -141,18 +249,110 @@ def test_sensitive_and_unknown_configuration_fields_are_rejected() -> None:
     assert "unsupported_node_config" in codes
 
 
-def test_agent_tool_permissions_are_allowlisted() -> None:
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Use gsk_" + "x" * 28,
+        "password=synthetic-test-password",
+        "-----BEGIN " + "PRIVATE KEY-----",
+    ],
+)
+def test_inline_credentials_in_workflow_text_block_publication(
+    instruction: str,
+) -> None:
     workflow = valid_workflow()
     agent = workflow.nodes[3].model_copy(
-        update={"config": {**workflow.nodes[3].config, "allowed_tools": ["shell.run"]}}
+        update={
+            "config": {
+                **workflow.nodes[3].config,
+                "instructions": instruction,
+            }
+        }
+    )
+    nodes = list(workflow.nodes)
+    nodes[3] = agent
+    workflow = workflow.model_copy(update={"nodes": nodes})
+
+    issues = validate_workflow(workflow)
+    assert "inline_secret" in {issue.code for issue in issues}
+    assert all(instruction not in issue.message for issue in issues)
+    with pytest.raises(ValueError, match="inline_secret"):
+        publish_workflow(workflow)
+
+
+@pytest.mark.parametrize("tool", ["shell.run", "ticket.read"])
+def test_agent_tool_permissions_reject_unsupported_tools(tool: str) -> None:
+    workflow = valid_workflow()
+    agent = workflow.nodes[3].model_copy(
+        update={"config": {**workflow.nodes[3].config, "allowed_tools": [tool]}}
     )
     workflow = workflow.model_copy(
         update={"nodes": [*workflow.nodes[:3], agent, *workflow.nodes[4:]]}
     )
 
-    assert "unsupported_agent_tool" in {
-        issue.code for issue in validate_workflow(workflow)
-    }
+    assert "unsupported_agent_tool" in {issue.code for issue in validate_workflow(workflow)}
+    with pytest.raises(ValueError, match="unsupported_agent_tool"):
+        publish_workflow(workflow)
+
+
+@pytest.mark.parametrize(
+    ("config_key", "value", "expected_issue"),
+    [
+        ("role", "x" * 81, "invalid_agent_role"),
+        ("role", "   ", "invalid_agent_role"),
+        ("instructions", "x" * 241, "invalid_agent_instructions"),
+        ("instructions", "   ", "invalid_agent_instructions"),
+        ("model_ref", "m" * 201, "invalid_agent_model_ref"),
+        ("provider", "arbitrary-code", "unsupported_agent_provider"),
+    ],
+)
+def test_agent_configuration_bounds_are_enforced_before_publication(
+    config_key: str, value: str, expected_issue: str
+) -> None:
+    workflow = valid_workflow()
+    agent = workflow.nodes[3].model_copy(
+        update={
+            "config": {
+                **workflow.nodes[3].config,
+                config_key: value,
+            }
+        }
+    )
+    nodes = list(workflow.nodes)
+    nodes[3] = agent
+    workflow = workflow.model_copy(update={"nodes": nodes})
+
+    issues = validate_workflow(workflow)
+    assert expected_issue in {issue.code for issue in issues}
+    assert all(value not in issue.message for issue in issues)
+    with pytest.raises(ValueError, match=expected_issue):
+        publish_workflow(workflow)
+
+
+@pytest.mark.parametrize(
+    ("node_index", "config_key", "value", "expected_issue"),
+    [
+        (5, "required_role", ["Approver"], "invalid_approval_role"),
+        (5, "required_role", {"role": "Approver"}, "invalid_approval_role"),
+        (6, "operation", ["public_reply"], "unsafe_publish_operation"),
+        (6, "operation", {"operation": "public_reply"}, "unsafe_publish_operation"),
+    ],
+)
+def test_unhashable_allowlist_values_return_validation_issues(
+    node_index: int,
+    config_key: str,
+    value: object,
+    expected_issue: str,
+) -> None:
+    workflow = valid_workflow()
+    node = workflow.nodes[node_index].model_copy(
+        update={"config": {**workflow.nodes[node_index].config, config_key: value}}
+    )
+    nodes = list(workflow.nodes)
+    nodes[node_index] = node
+    workflow = workflow.model_copy(update={"nodes": nodes})
+
+    assert expected_issue in {issue.code for issue in validate_workflow(workflow)}
 
 
 def test_publish_freezes_a_snapshot_and_fork_advances_version() -> None:

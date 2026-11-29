@@ -130,16 +130,32 @@ def _parser() -> argparse.ArgumentParser:
     create = commands.add_parser("create", help="Create a new backup without overwriting files.")
     create.add_argument("destination", type=Path)
     create.add_argument("--source", type=Path, default=configured_store_path())
+    create.add_argument(
+        "--sqlite-only",
+        action="store_true",
+        help="Explicitly target SQLite even when the active runner store is PostgreSQL.",
+    )
     restore = commands.add_parser("restore", help="Restore a backup while the app is stopped.")
     restore.add_argument("source", type=Path)
     restore.add_argument("--destination", type=Path, default=configured_store_path())
     restore.add_argument("--replace", action="store_true", help="Replace an existing database after creating a safety backup.")
+    restore.add_argument(
+        "--sqlite-only",
+        action="store_true",
+        help="Explicitly target SQLite even when the active runner store is PostgreSQL.",
+    )
     return parser
 
 
 def main() -> int:
     args = _parser().parse_args()
     try:
+        if os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip() and not args.sqlite_only:
+            raise ValueError(
+                "PostgreSQL is the active runner store, but this command only backs up SQLite. "
+                "Use the database operator's PostgreSQL backup process, or pass --sqlite-only "
+                "to explicitly target a separate SQLite database."
+            )
         if args.command == "create":
             result = create_backup(args.source, args.destination)
             print(f"Verified backup created: {result}")

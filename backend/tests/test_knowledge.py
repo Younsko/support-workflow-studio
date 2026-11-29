@@ -12,7 +12,7 @@ def _approval_record(path: str) -> dict[str, str]:
         "path": path,
         "approval_status": "approved",
         "owner_ref": "synthetic-test-owner",
-        "approved_at": "2026-11-22",
+        "approved_at": "2026-11-22T12:00:00Z",
         "approval_evidence_ref": "synthetic-fixture",
     }
 
@@ -103,6 +103,25 @@ def test_local_knowledge_rejects_unapproved_source_record(tmp_path, monkeypatch)
     assert "without complete approval metadata" in status["message"]
 
 
+@pytest.mark.parametrize(
+    "approved_at",
+    ["not-a-date", "2026-11-22", "2026-11-22T12:00:00"],
+)
+def test_local_knowledge_requires_timezone_aware_approval_timestamp(
+    approved_at: str, tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "guide.md").write_text("# Approved guidance\nText", encoding="utf-8")
+    record = _approval_record("guide.md")
+    record["approved_at"] = approved_at
+    _write_manifest(tmp_path, [record])
+    monkeypatch.setenv("KNOWLEDGE_DIR", str(tmp_path))
+
+    status = knowledge_status()
+
+    assert status["available"] is False
+    assert "without complete approval metadata" in status["message"]
+
+
 def test_confluence_consent_is_bound_to_selected_site_and_spaces(monkeypatch) -> None:
     from app.confluence import ConfluenceConfig
     from app.knowledge import retrieve_configured
@@ -166,8 +185,14 @@ async def test_confluence_retrieval_preserves_source_version_and_id(monkeypatch)
     monkeypatch.setenv("CONFLUENCE_SEARCH_CONSENT_SCOPE", config.consent_scope)
 
     class FakeAdapter:
+        provider_id = "confluence-cloud"
+        capabilities = frozenset({"connection_check", "search", "versioned_evidence"})
+
         def __init__(self, received):
             assert received.credential_scope == config.credential_scope
+
+        async def check_connection(self):
+            return {"site_reachable": True, "result_count": 1}
 
         async def search(self, query):
             assert query == "Synthetic VPN support issue"

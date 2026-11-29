@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "dev:control-plane": "vite --host 127.0.0.1 --port 5174 --strictPort --configLoader runner --open /control-plane.html",
-    "build": "tsc -b && vite build",
+    "test:unit": "node --test scripts/*.test.mjs",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "build": "npm run test:unit && npm run check:i18n && tsc -b && vite build --configLoader runner",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

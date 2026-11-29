@@ -16,6 +16,12 @@ from .connector_sdk import (
     ITSMConnectorRegistry,
 )
 from .schemas import CaseRecord
+from .secret_sources import read_secret_from_env
+from .servicenow import (
+    ServiceNowAdapter,
+    ServiceNowConfig,
+    ServiceNowConfigurationError,
+)
 from .ticket_snapshot import jira_ticket_fingerprint
 
 
@@ -43,6 +49,9 @@ class JiraOutcomeUnknown(JiraRequestError, ITSMOutcomeUnknown):
     """Jira may have accepted a write, so the caller must not retry blindly."""
 
 
+_MAX_JIRA_RESPONSE_BYTES = 1_048_576
+
+
 @dataclass(frozen=True)
 class JiraConfig:
     base_url: str
@@ -53,10 +62,11 @@ class JiraConfig:
 
     @classmethod
     def from_env(cls) -> JiraConfig:
+        api_token = read_secret_from_env("JSM_API_TOKEN")
         return cls(
             base_url=os.getenv("JSM_BASE_URL", "").strip().rstrip("/"),
             email=os.getenv("JSM_USER_EMAIL", "").strip(),
-            api_token=os.getenv("JSM_API_TOKEN", "").strip(),
+            api_token=api_token,
             service_desk_id=os.getenv("JSM_SERVICE_DESK_ID", "").strip(),
             queue_id=os.getenv("JSM_QUEUE_ID", "").strip(),
         )
@@ -84,8 +94,8 @@ class JiraConfig:
             raise JiraConfigurationError("Jira Cloud URL has an invalid port.") from exc
         if (
             parsed.scheme != "https"
-            or parsed.username
-            or parsed.password
+            or parsed.username is not None
+            or parsed.password is not None
             or port not in (None, 443)
             or parsed.query
             or parsed.fragment
@@ -165,22 +175,93 @@ def _retry_after_delay(response: object, max_wait: float = 5.0) -> float | None:
 
 
 async def _get_with_rate_limit_retry(
-    client: httpx.AsyncClient, path: str, params: dict[str, int] | None = None
+    client: httpx.AsyncClient,
+    path: str,
+    params: dict[str, str | int] | None = None,
+    *,
+    max_response_bytes: int = _MAX_JIRA_RESPONSE_BYTES,
 ) -> httpx.Response:
-    """Retry idempotent reads at most twice when Jira returns HTTP 429."""
+    """Retry safe reads at most twice and cap the decoded Jira response size."""
+    if not 1 <= max_response_bytes <= 10_485_760:
+        raise ValueError("max_response_bytes must be between 1 and 10 MiB.")
     for attempt in range(3):
-        response = (
-            await client.get(path)
-            if params is None
-            else await client.get(path, params=params)
-        )
-        if getattr(response, "status_code", 200) != 429 or attempt == 2:
+        stream = getattr(client, "stream", None)
+        if not callable(stream):
+            # Lightweight third-party adapter test doubles may implement only
+            # get(); production always uses httpx's streaming API below.
+            response = (
+                await client.get(path)
+                if params is None
+                else await client.get(path, params=params)
+            )
+            content = getattr(response, "content", b"")
+            if isinstance(content, bytes) and len(content) > max_response_bytes:
+                raise JiraRequestError("Jira response exceeded the supported size limit.")
+            if getattr(response, "status_code", 200) == 429 and attempt < 2:
+                delay = _retry_after_delay(response)
+                if delay is not None:
+                    await asyncio.sleep(delay)
+                    continue
             return response
-        delay = _retry_after_delay(response)
-        if delay is None:
-            return response
-        await asyncio.sleep(delay)
+
+        async with stream("GET", path, params=params) as response:
+            if response.status_code == 429 and attempt < 2:
+                delay = _retry_after_delay(response)
+                if delay is not None:
+                    retry = True
+                else:
+                    retry = False
+            else:
+                retry = False
+            if retry:
+                # Leave the response context before sleeping/retrying.
+                pass
+            else:
+                response.raise_for_status()
+                content_length = response.headers.get("content-length", "")
+                if content_length.isdigit() and int(content_length) > max_response_bytes:
+                    raise JiraRequestError("Jira response exceeded the supported size limit.")
+                chunks: list[bytes] = []
+                size = 0
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > max_response_bytes:
+                        raise JiraRequestError("Jira response exceeded the supported size limit.")
+                    chunks.append(chunk)
+                bounded_response = httpx.Response(
+                    response.status_code,
+                    headers=response.headers,
+                    content=b"".join(chunks),
+                    request=response.request,
+                    extensions=response.extensions,
+                )
+        if retry:
+            await asyncio.sleep(delay)
+            continue
+        return bounded_response
     raise AssertionError("Unreachable Jira read retry state.")
+
+
+async def _read_bounded_jira_response(
+    response: httpx.Response, *, max_response_bytes: int = _MAX_JIRA_RESPONSE_BYTES
+) -> httpx.Response:
+    content_length = response.headers.get("content-length", "")
+    if content_length.isdigit() and int(content_length) > max_response_bytes:
+        raise JiraRequestError("Jira response exceeded the supported size limit.")
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > max_response_bytes:
+            raise JiraRequestError("Jira response exceeded the supported size limit.")
+        chunks.append(chunk)
+    return httpx.Response(
+        response.status_code,
+        headers=response.headers,
+        content=b"".join(chunks),
+        request=response.request,
+        extensions=response.extensions,
+    )
 
 
 async def list_service_desks(config: JiraConfig) -> list[dict[str, str]]:
@@ -347,6 +428,9 @@ async def list_queue_cases(
                 body=_extract_text(fields.get("description"))[:4000],
                 impact="Impact not verified",
                 tags=["jira-cloud", "external-ticket"],
+                source_created_at=fields.get("created"),
+                source_updated_at=fields.get("updated"),
+                closed_at=fields.get("resolutiondate"),
             )
         )
     return results
@@ -374,6 +458,15 @@ async def get_request_details(config: JiraConfig, issue_key: str) -> dict[str, o
             )
             response.raise_for_status()
             payload = response.json()
+            issue_response = await _get_with_rate_limit_retry(
+                client,
+                f"/rest/api/3/issue/{issue_key}",
+                {
+                    "fields": "summary,description,status,priority,issuetype,reporter,updated,resolutiondate"
+                },
+            )
+            issue_response.raise_for_status()
+            issue_payload = issue_response.json()
     except httpx.HTTPStatusError as exc:
         raise JiraRequestError(
             f"Jira ticket read failed (HTTP {exc.response.status_code})."
@@ -403,18 +496,42 @@ async def get_request_details(config: JiraConfig, issue_key: str) -> dict[str, o
         ),
         "",
     )
-    current_status = payload.get("currentStatus")
-    current_status = current_status if isinstance(current_status, dict) else {}
-    normalized_summary = str(summary_value)
-    normalized_description = _extract_text(description_value)
-    normalized_status = str(current_status.get("status") or "")
+    fields = issue_payload.get("fields") if isinstance(issue_payload, dict) else None
+    if not isinstance(fields, dict):
+        raise JiraRequestError("Jira issue details response has an unsupported shape.")
+    issue_status = fields.get("status")
+    issue_priority = fields.get("priority")
+    issue_type = fields.get("issuetype")
+    reporter = fields.get("reporter")
+    issue_status = issue_status if isinstance(issue_status, dict) else {}
+    issue_priority = issue_priority if isinstance(issue_priority, dict) else {}
+    issue_type = issue_type if isinstance(issue_type, dict) else {}
+    reporter = reporter if isinstance(reporter, dict) else {}
+    normalized_summary = str(fields.get("summary") or summary_value)
+    normalized_description = _extract_text(
+        fields.get("description") if fields.get("description") is not None else description_value
+    )
+    normalized_status = str(issue_status.get("name") or "")
+    status_category = issue_status.get("statusCategory")
+    status_category = status_category if isinstance(status_category, dict) else {}
+    normalized_priority = str(issue_priority.get("name") or "Untriaged")
+    normalized_category = str(issue_type.get("name") or "Service request")
+    normalized_requester = str(reporter.get("displayName") or "Jira requester")
     return {
         "summary": normalized_summary[:120],
         "description": normalized_description[:4000],
         "status": normalized_status,
-        "status_category": str(current_status.get("statusCategory") or ""),
+        "status_category": str(status_category.get("key") or ""),
+        "priority": normalized_priority[:30],
+        "category": normalized_category[:80],
+        "requester": normalized_requester[:80],
         "source_snapshot_hash": jira_ticket_fingerprint(
-            normalized_summary, normalized_description, normalized_status
+            normalized_summary,
+            normalized_description,
+            normalized_status,
+            normalized_priority,
+            normalized_category,
+            normalized_requester,
         ),
     }
 
@@ -440,24 +557,52 @@ async def create_public_comment(
         raise JiraConfigurationError("Ticket key contains unsupported characters.")
     try:
         async with _http_client(config) as client:
-            response = await client.post(
-                f"/rest/servicedeskapi/request/{issue_key}/comment",
-                json={"body": body, "public": True},
-            )
-            if response.is_error:
-                if response.status_code >= 500:
-                    raise JiraOutcomeUnknown(
-                        f"Jira returned HTTP {response.status_code}; inspect the ticket before retrying."
+            path = f"/rest/servicedeskapi/request/{issue_key}/comment"
+            request_body = {"body": body, "public": True}
+            stream = getattr(client, "stream", None)
+            if callable(stream):
+                async with stream("POST", path, json=request_body) as response:
+                    if not 200 <= response.status_code < 300:
+                        if 300 <= response.status_code or response.status_code >= 500:
+                            raise JiraOutcomeUnknown(
+                                f"Jira returned HTTP {response.status_code}; inspect the ticket before retrying."
+                            )
+                        raise JiraRequestError(
+                            f"Jira rejected the comment (HTTP {response.status_code})."
+                        )
+                    try:
+                        bounded_response = await _read_bounded_jira_response(response)
+                        payload = bounded_response.json()
+                    except JiraRequestError as exc:
+                        raise JiraOutcomeUnknown(
+                            "Jira returned an oversized success response; inspect the ticket before retrying."
+                        ) from exc
+                    except ValueError as exc:
+                        raise JiraOutcomeUnknown(
+                            "Jira returned an unreadable success response; inspect the ticket before retrying."
+                        ) from exc
+            else:
+                # Lightweight connector test doubles may only provide post().
+                response = await client.post(path, json=request_body)
+                if not 200 <= response.status_code < 300:
+                    if 300 <= response.status_code or response.status_code >= 500:
+                        raise JiraOutcomeUnknown(
+                            f"Jira returned HTTP {response.status_code}; inspect the ticket before retrying."
+                        )
+                    raise JiraRequestError(
+                        f"Jira rejected the comment (HTTP {response.status_code})."
                     )
-                raise JiraRequestError(
-                    f"Jira rejected the comment (HTTP {response.status_code})."
-                )
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise JiraOutcomeUnknown(
-                    "Jira returned an unreadable success response; inspect the ticket before retrying."
-                ) from exc
+                content = getattr(response, "content", b"")
+                if isinstance(content, bytes) and len(content) > _MAX_JIRA_RESPONSE_BYTES:
+                    raise JiraOutcomeUnknown(
+                        "Jira returned an oversized success response; inspect the ticket before retrying."
+                    )
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    raise JiraOutcomeUnknown(
+                        "Jira returned an unreadable success response; inspect the ticket before retrying."
+                    ) from exc
     except JiraRequestError:
         raise
     except httpx.HTTPError as exc:
@@ -475,6 +620,94 @@ async def create_public_comment(
             "Jira did not confirm the comment ID and public visibility; inspect the request before retrying."
         )
     return {"id": str(payload["id"]), "public": "True"}
+
+
+async def get_request_comment(
+    config: JiraConfig, issue_key: str, comment_id: str
+) -> dict[str, object] | None:
+    """Read one Jira comment for fail-closed publish reconciliation."""
+    if not config.configured:
+        raise JiraConfigurationError(
+            "Jira Service Management connection is not configured."
+        )
+    if (
+        not issue_key
+        or len(issue_key) > 80
+        or any(
+            char
+            not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+            for char in issue_key
+        )
+    ):
+        raise JiraConfigurationError("Ticket key contains unsupported characters.")
+    if not comment_id.isdigit() or len(comment_id) > 128:
+        raise JiraConfigurationError("Jira comment ID must be numeric.")
+    try:
+        async with _http_client(config) as client:
+            path = f"/rest/servicedeskapi/request/{issue_key}/comment/{comment_id}"
+            stream = getattr(client, "stream", None)
+            if callable(stream):
+                async with stream("GET", path) as response:
+                    if response.status_code == 404:
+                        return None
+                    if response.status_code != 200:
+                        raise JiraRequestError(
+                            f"Jira comment lookup failed (HTTP {response.status_code})."
+                        )
+                    bounded_response = await _read_bounded_jira_response(response)
+                    payload = bounded_response.json()
+            else:
+                response = await client.get(path)
+                if response.status_code == 404:
+                    return None
+                if response.status_code != 200:
+                    raise JiraRequestError(
+                        f"Jira comment lookup failed (HTTP {response.status_code})."
+                    )
+                content = getattr(response, "content", b"")
+                if isinstance(content, bytes) and len(content) > _MAX_JIRA_RESPONSE_BYTES:
+                    raise JiraRequestError("Jira response exceeded the supported size limit.")
+                payload = response.json()
+    except JiraRequestError:
+        raise
+    except httpx.HTTPError as exc:
+        raise JiraRequestError(
+            f"Jira comment lookup could not be completed ({type(exc).__name__})."
+        ) from exc
+    except ValueError as exc:
+        raise JiraRequestError("Jira comment response has an unsupported shape.") from exc
+    if (
+        not isinstance(payload, dict)
+        or str(payload.get("id", "")) != comment_id
+        or not isinstance(payload.get("body"), str)
+        or not isinstance(payload.get("public"), bool)
+    ):
+        raise JiraRequestError("Jira comment response has an unsupported shape.")
+    created = payload.get("created")
+    created_at: datetime | None = None
+    if isinstance(created, dict):
+        epoch_millis = created.get("epochMillis")
+        iso8601 = created.get("iso8601")
+        if isinstance(epoch_millis, int) and not isinstance(epoch_millis, bool):
+            try:
+                created_at = datetime.fromtimestamp(epoch_millis / 1000, UTC)
+            except (OverflowError, OSError, ValueError):
+                created_at = None
+        elif isinstance(iso8601, str):
+            try:
+                parsed = datetime.fromisoformat(iso8601)
+                if parsed.tzinfo is not None:
+                    created_at = parsed.astimezone(UTC)
+            except ValueError:
+                created_at = None
+    if created_at is None:
+        raise JiraRequestError("Jira comment response has no valid creation time.")
+    return {
+        "id": comment_id,
+        "body": payload["body"],
+        "public": payload["public"],
+        "created_at": created_at.isoformat(),
+    }
 
 
 @dataclass(frozen=True)
@@ -512,6 +745,11 @@ class JiraServiceManagementAdapter:
     async def publish_public_reply(self, issue_key: str, body: str) -> dict[str, str]:
         return await create_public_comment(self.config, issue_key, body)
 
+    async def get_request_comment(
+        self, issue_key: str, comment_id: str
+    ) -> dict[str, object] | None:
+        return await get_request_comment(self.config, issue_key, comment_id)
+
 
 ITSM_CONNECTORS = ITSMConnectorRegistry()
 
@@ -524,14 +762,25 @@ def _create_jira_adapter(configuration: object | None) -> ITSMAdapter:
     return JiraServiceManagementAdapter(configuration)
 
 
+def _create_servicenow_adapter(configuration: object | None) -> ITSMAdapter:
+    if configuration is None:
+        return ServiceNowAdapter(ServiceNowConfig.from_env())
+    if not isinstance(configuration, ServiceNowConfig):
+        raise ServiceNowConfigurationError(
+            "ServiceNow connector configuration has an unsupported type."
+        )
+    return ServiceNowAdapter(configuration)
+
+
 ITSM_CONNECTORS.register(
     JiraServiceManagementAdapter.provider_id,
     _create_jira_adapter,
 )
+ITSM_CONNECTORS.register(ServiceNowAdapter.provider_id, _create_servicenow_adapter)
 
 
 def create_itsm_adapter(
-    provider_id: str, config: JiraConfig | None = None
+    provider_id: str, config: object | None = None
 ) -> ITSMAdapter:
     """Construct a registered, contract-checked provider; unknown names fail closed."""
     try:

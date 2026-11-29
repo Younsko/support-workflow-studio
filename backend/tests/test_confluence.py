@@ -29,6 +29,7 @@ def test_site_and_space_allowlist_are_strict() -> None:
         config(base_url="http://example.atlassian.net"),
         config(base_url="https://example.atlassian.net.evil.test"),
         config(base_url="https://user:pass@example.atlassian.net"),
+        config(base_url="https://@example.atlassian.net"),
         config(base_url="https://example.atlassian.net/wiki"),
         config(space_keys=("HELP) OR type=attachment",)),
         config(space_keys=()),
@@ -110,6 +111,30 @@ async def test_search_ignores_archived_or_non_page_content() -> None:
                 "id": "456", "type": "page", "status": "archived", "title": "Old",
                 "space": {"key": "HELP"}, "version": {"number": 1, "when": "2026-01-01"},
                 "body": {"storage": {"value": "Old content"}},
+            },
+        )
+
+    evidence = await ConfluenceAdapter(
+        config(), transport=httpx.MockTransport(handler)
+    ).search("VPN disconnect")
+    assert evidence == []
+
+
+@pytest.mark.asyncio
+async def test_search_ignores_page_response_with_mismatched_content_id() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/search"):
+            return httpx.Response(200, json={"results": [{"content": {"id": "456"}}]})
+        return httpx.Response(
+            200,
+            json={
+                "id": "789",
+                "type": "page",
+                "status": "current",
+                "title": "Unexpected page",
+                "space": {"key": "HELP"},
+                "version": {"number": 1, "when": "2026-01-01T00:00:00Z"},
+                "body": {"storage": {"value": "Content from another page."}},
             },
         )
 

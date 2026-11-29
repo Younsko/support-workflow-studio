@@ -19,7 +19,17 @@ _WORKFLOW_BUILDERS = frozenset({"Owner", "Admin", "Builder"})
 _RUN_OPERATORS = frozenset({"Owner", "Admin", "Builder", "Operator"})
 _APPROVERS = frozenset({"Owner", "Admin", "Approver"})
 _ALL_ROLES = frozenset({"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"})
+_ACTION_ROLES = {
+    "read_support_data": _ALL_ROLES,
+    "edit_workflow": _WORKFLOW_BUILDERS,
+    "operate_ticket": _RUN_OPERATORS,
+    "approve_draft": _APPROVERS,
+    "manage_connections": _OWNER_ADMIN,
+    "manage_retention_policy": _OWNER_ADMIN,
+    "publish_ticket_reply": _APPROVERS,
+}
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+RUNNER_SESSION_COOKIE = "__Host-sws-runner-session"
 
 
 class RunnerAuthConfigurationError(RuntimeError):
@@ -31,6 +41,7 @@ class RunnerAuthConfig:
     identity: RunnerIdentity
     issuer: str
     jwks_uri: str
+    control_plane_api_url: str
     allowed_hosts: frozenset[str]
     allowed_origins: frozenset[str]
     audit_hash_key: bytes
@@ -54,6 +65,8 @@ class RunnerAuthConfig:
         jwks_uri = os.getenv("SUPPORT_RUNNER_SESSION_JWKS_URI", "").strip()
         _require_https_url(issuer, "SUPPORT_RUNNER_SESSION_ISSUER")
         _require_https_url(jwks_uri, "SUPPORT_RUNNER_SESSION_JWKS_URI")
+        control_plane_api_url = os.getenv("SUPPORT_CONTROL_PLANE_API_URL", "").strip()
+        _require_api_base_url(control_plane_api_url)
 
         raw_hosts = os.getenv("SUPPORT_RUNNER_ALLOWED_HOSTS", "")
         hosts = frozenset(host.strip().lower() for host in raw_hosts.split(",") if host.strip())
@@ -82,6 +95,7 @@ class RunnerAuthConfig:
             identity=identity,
             issuer=issuer,
             jwks_uri=jwks_uri,
+            control_plane_api_url=control_plane_api_url.rstrip("/"),
             allowed_hosts=hosts,
             allowed_origins=origins,
             audit_hash_key=audit_hash_secret.encode("utf-8"),
@@ -93,16 +107,52 @@ class RunnerAuthConfig:
 
 
 def _require_https_url(value: str, name: str) -> None:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise RunnerAuthConfigurationError(f"{name} must be a clean HTTPS URL.") from exc
     if (
         parsed.scheme != "https"
         or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
         or parsed.query
         or parsed.fragment
     ):
         raise RunnerAuthConfigurationError(f"{name} must be a clean HTTPS URL.")
+
+
+def _require_api_base_url(value: str) -> None:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise RunnerAuthConfigurationError(
+            "SUPPORT_CONTROL_PLANE_API_URL must be HTTPS, or HTTP on loopback, without a path or credentials."
+        ) from exc
+    try:
+        loopback = bool(parsed.hostname) and (
+            ipaddress.ip_address(parsed.hostname).is_loopback
+            if parsed.hostname != "localhost"
+            else True
+        )
+    except ValueError:
+        loopback = False
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback))
+    ):
+        raise RunnerAuthConfigurationError(
+            "SUPPORT_CONTROL_PLANE_API_URL must be HTTPS, or HTTP on loopback, without a path or credentials."
+        )
 
 
 def _is_valid_host(value: str) -> bool:
@@ -115,12 +165,19 @@ def _is_valid_host(value: str) -> bool:
 
 
 def _normalize_origin(value: str) -> str:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise RunnerAuthConfigurationError(
+            "SUPPORT_RUNNER_ALLOWED_ORIGINS must contain clean HTTP(S) origins."
+        ) from exc
     if (
         parsed.scheme not in {"https", "http"}
         or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
         or parsed.path not in {"", "/"}
         or parsed.query
         or parsed.fragment
@@ -145,8 +202,19 @@ def required_roles(method: str, path: str) -> frozenset[str] | None:
     normalized_path = path.rstrip("/") or "/"
 
     if method in {"GET", "HEAD"}:
-        if normalized_path in {"/api/setup", "/api/health"}:
+        if normalized_path in {
+            "/api/setup",
+            "/api/setup/readiness",
+            "/api/retention/preview",
+            "/api/retention/migration-report",
+            "/api/retention/policy",
+            "/api/retention/policy/events",
+        }:
             return _OWNER_ADMIN
+        if normalized_path == "/api/health":
+            # Provider identity and credential-present status are non-secret
+            # operational metadata needed by operators in the support UI.
+            return _ALL_ROLES
         if normalized_path in {
             "/api/cases",
             "/api/integrations/status",
@@ -169,18 +237,63 @@ def required_roles(method: str, path: str) -> frozenset[str] | None:
 
     if normalized_path == "/api/setup" or normalized_path.startswith("/api/setup/"):
         return _OWNER_ADMIN
-    if normalized_path == "/api/itsm/sync" or normalized_path == "/api/cases":
+    if normalized_path == "/api/retention/policy":
+        return _OWNER_ADMIN
+    if normalized_path in {"/api/itsm/sync", "/api/servicenow/sync", "/api/cases"}:
         return _RUN_OPERATORS
     if normalized_path == "/api/workflows":
         return _RUN_OPERATORS
     if re.fullmatch(r"/api/v1/workflows/[^/]+/runs", normalized_path):
         return _RUN_OPERATORS
-    if re.fullmatch(r"/api/workflows/[^/]+/(?:decision|publish-ticket-reply)", normalized_path):
+    if re.fullmatch(
+        r"/api/workflows/[^/]+/(?:decision|publish-ticket-reply|reconcile-ticket-reply|simulate-publication)",
+        normalized_path,
+    ):
         return _APPROVERS
     if normalized_path.startswith("/api/v1/workflows"):
         return _WORKFLOW_BUILDERS
 
     return None
+
+
+def required_action(method: str, path: str) -> str | None:
+    """Map authenticated API requests to a control-plane freshness check."""
+    method = method.upper()
+    normalized_path = path.rstrip("/") or "/"
+    roles = required_roles(method, normalized_path)
+    if roles is None or method == "OPTIONS":
+        return None
+    if method in {"GET", "HEAD"}:
+        return "read_support_data"
+    if normalized_path == "/api/setup" or normalized_path.startswith("/api/setup/"):
+        return "manage_connections"
+    if method == "PUT" and normalized_path == "/api/retention/policy":
+        return "manage_retention_policy"
+    if re.fullmatch(r"/api/workflows/[^/]+/decision", normalized_path):
+        return "approve_draft"
+    if re.fullmatch(
+        r"/api/workflows/[^/]+/(?:publish-ticket-reply|reconcile-ticket-reply|simulate-publication)",
+        normalized_path,
+    ):
+        return "publish_ticket_reply"
+    if (
+        normalized_path
+        in {
+            "/api/cases",
+            "/api/itsm/sync",
+            "/api/servicenow/sync",
+            "/api/workflows",
+        }
+        or re.fullmatch(r"/api/v1/workflows/[^/]+/runs", normalized_path)
+    ):
+        return "operate_ticket"
+    if normalized_path.startswith("/api/v1/workflows"):
+        return "edit_workflow"
+    return None
+
+
+def allowed_roles_for_action(action: str) -> frozenset[str] | None:
+    return _ACTION_ROLES.get(action)
 
 
 def authenticate_bearer(

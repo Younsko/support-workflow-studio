@@ -1,8 +1,27 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _trusted_utc_timestamp(value: object) -> datetime | None:
+    """Parse an offset-aware timestamp; naive or malformed source dates fail closed."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
 
 
 class CaseRecord(BaseModel):
@@ -19,6 +38,14 @@ class CaseRecord(BaseModel):
     tags: list[str] = Field(default_factory=list)
     source: str = "demo"
     external_key: str | None = None
+    source_created_at: datetime | None = None
+    source_updated_at: datetime | None = None
+    closed_at: datetime | None = None
+
+    @field_validator("source_created_at", "source_updated_at", "closed_at", mode="before")
+    @classmethod
+    def require_trusted_source_timestamp(cls, value: object) -> datetime | None:
+        return _trusted_utc_timestamp(value)
 
 
 class StageRecord(BaseModel):
@@ -74,11 +101,14 @@ class WorkflowResult(BaseModel):
     provider_mode: str
     model_name: str
     started_at: str
+    terminal_at: datetime | None = None
     elapsed_ms: int
     source_snapshot_hash: str | None = None
     approval_version: int = 0
     score: float
     rounds: int
+    model_calls: int = 0
+    execution_mode: Literal["standard", "synthetic_test"] = "standard"
     revision_count: int = 0
     human_edited: bool = False
     candidate_count: int
@@ -107,6 +137,11 @@ class WorkflowResult(BaseModel):
     workflow_content_hash: str | None = None
     workflow_node_ids: list[str] = Field(default_factory=list)
 
+    @field_validator("terminal_at", mode="before")
+    @classmethod
+    def require_trusted_terminal_timestamp(cls, value: object) -> datetime | None:
+        return _trusted_utc_timestamp(value)
+
 
 class RunRequest(BaseModel):
     case_id: str
@@ -119,6 +154,7 @@ class PublishedWorkflowRunRequest(BaseModel):
     workflow_version: int = Field(ge=1)
     workflow_content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    execution_mode: Literal["live", "synthetic_test"] = "live"
     candidate_count: int = Field(default=2, ge=1, le=3)
     include_model_council: bool = False
 
@@ -127,6 +163,11 @@ class DecisionRequest(BaseModel):
     decision: Literal["approve", "edit", "reject"]
     expected_version: int = Field(ge=0)
     edited_draft: str | None = Field(default=None, max_length=5000)
+
+
+class PublishReconciliationRequest(BaseModel):
+    comment_id: str = Field(min_length=1, max_length=128, pattern=r"^\d+$")
+    confirmed_published: Literal[True]
 
 
 class IntakeRequest(BaseModel):
@@ -141,6 +182,7 @@ class WorkspaceMetrics(BaseModel):
     total_cases: int
     workflow_runs: int
     live_model_runs: int
+    live_model_calls: int = 0
     drafts_passing_gate: int
     reviewer_approved_runs: int
     reviewer_edited_runs: int

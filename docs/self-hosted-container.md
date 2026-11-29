@@ -1,6 +1,6 @@
 # Self-hosted container preview
 
-This Compose package runs the current single-operator prototype on one customer-controlled machine. It binds the web app to `127.0.0.1`, persists local workflow state in a named Docker volume, runs as a non-root user, drops Linux capabilities, and uses a read-only container filesystem. To preserve the app's loopback-only guard across Docker's local port forwarding, Compose assigns a dedicated private subnet and the API trusts only that network's gateway address when the request Host is still a loopback hostname. Do not publish the app port on another interface. It does not add user accounts, workspace isolation, a remote runner protocol, or production multi-worker support.
+This Compose package runs the local support runner on one customer-controlled machine. By default, it is a single-operator local preview bound to `127.0.0.1`. An optional experimental OIDC mode can bind this runner to one control-plane workspace and runner identity, enforce workspace roles on runner APIs, and report metadata-only heartbeats and audit events. The app persists local workflow state in a named Docker volume, runs as a non-root user, drops Linux capabilities, and uses a read-only container filesystem. To preserve the app's loopback-only guard across Docker's local port forwarding, Compose assigns a dedicated private subnet and the API trusts only that network's gateway address when the request Host is still a loopback hostname. Do not publish the app port on another interface. Remote team access requires the optional OIDC mode and a separately secured HTTPS reverse proxy; the runner remains an experimental, one-workspace-per-runner deployment, not a production multi-tenant service.
 
 ## Prerequisites
 
@@ -8,6 +8,8 @@ This Compose package runs the current single-operator prototype on one customer-
 - A machine where local operators can access `http://127.0.0.1:8000`.
 
 If `172.29.241.0/24` conflicts with a local VPN or Docker network, set both `SUPPORT_COMPOSE_SUBNET` and `SUPPORT_TRUSTED_LOCAL_CLIENT_IP` in the shell or Compose `.env` before starting. The trusted address must be the gateway inside the selected subnet; the app accepts only that exact source address and loopback Host names. A different Host header is still rejected.
+
+For remote access through a reverse proxy, keep port `8000` bound to loopback and set `SUPPORT_TRUSTED_PROXY_IPS` to the exact IP address or addresses from which Uvicorn receives proxy connections. Its Compose default trusts only the configured network gateway plus IPv4 and IPv6 loopback; when `SUPPORT_TRUSTED_PROXY_IPS` is unset, that gateway follows `SUPPORT_TRUSTED_LOCAL_CLIENT_IP`. If the proxy reaches the runner from a different address, set `SUPPORT_TRUSTED_PROXY_IPS` explicitly; never use `*`. The proxy must overwrite `X-Forwarded-Proto` with `https`, preserve the approved public `Host`, and forward only the required application paths. The browser must use HTTPS, and `SUPPORT_RUNNER_ALLOWED_HOSTS` / `SUPPORT_RUNNER_ALLOWED_ORIGINS` must match the public runner hostname and browser origin. Confirm the actual proxy source IP on the deployment host before enabling remote access. Uvicorn only uses forwarded scheme/client headers from configured trusted proxy addresses ([Uvicorn settings](https://uvicorn.dev/settings/)).
 
 ## Start
 
@@ -18,6 +20,48 @@ docker compose up --build --detach
 ```
 
 Open `http://127.0.0.1:8000`. The default provider is deterministic demo mode and the UI serves from the same origin as the API. Configure Jira, approved knowledge, and a model in Setup only after reviewing the data flow and the selected services' access. Do not put credentials in the image, Compose file, or source control.
+
+## Optional PostgreSQL runner
+
+The default Compose command above uses SQLite for a quick local preview. For a fresh single-host runner with Postgres-backed cases, runs, leases, journals, outbox, monitor state, and workflow definitions, copy `.env.example` to the ignored `.env` file, set `SUPPORT_WORKFLOW_POSTGRES_PASSWORD` to a URL-safe random value (for example, generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`), then start the overlay:
+
+```powershell
+docker compose -f compose.yaml -f compose.postgres.yaml up --build --detach
+```
+
+The overlay starts the app only after the database health check succeeds. PostgreSQL has no published host port; it is reachable only over the Compose network. The app and database use persistent named volumes. Protect the ignored `.env` file, Docker access, and both volumes as local production data. The overlay pins the official PostgreSQL image to `17.12-alpine3.24`; see the [official Postgres image](https://hub.docker.com/_/postgres).
+
+This overlay is for a **fresh deployment**. On startup, the app checks the existing SQLite runtime database read-only and refuses the switch if it finds tickets, runs, claims, checkpoints, monitor state, setup proofs, usage records, retention settings, or a runner binding. That check prevents those records from silently disappearing from the active view; it does not migrate them. Only workflow-definition registry content has a one-time import path. Stop the SQLite runner, back it up, and plan a reviewed state migration before switching. Postgres also does not provide encryption at rest, scheduled backups, or production recovery guarantees here. Run the backup and restore drills in the [operations guide](operations-recovery.md), and do not treat this single-host configuration as hosted multi-tenant SaaS.
+
+## Optional local secret files
+
+Compose can read supported API credentials from customer-managed files under the ignored project-local `./secrets/` directory. This is an optional self-hosted file mount; it does not use Docker Swarm secrets or a hosted secret service. Compose bind-mounts `./secrets` read-only at `/run/secrets`. If the directory is absent, Compose's short bind-mount syntax creates an empty host directory, so the deployment remains runnable without secret files. To use a file, set its corresponding `*_FILE` variable in the ignored project `.env` to the path inside the container.
+
+| Credential | Host file | `.env` variable |
+| --- | --- | --- |
+| Primary model API key | `secrets/model_api_key` | `MODEL_API_KEY_FILE=/run/secrets/model_api_key` |
+| Council model API key | `secrets/council_api_key` | `COUNCIL_API_KEY_FILE=/run/secrets/council_api_key` |
+| Judge model API key | `secrets/judge_api_key` | `JUDGE_API_KEY_FILE=/run/secrets/judge_api_key` |
+| Jira Service Management API token | `secrets/jsm_api_token` | `JSM_API_TOKEN_FILE=/run/secrets/jsm_api_token` |
+| ServiceNow OAuth client secret | `secrets/servicenow_client_secret` | `SERVICENOW_CLIENT_SECRET_FILE=/run/secrets/servicenow_client_secret` |
+| Confluence API token | `secrets/confluence_api_token` | `CONFLUENCE_API_TOKEN_FILE=/run/secrets/confluence_api_token` |
+
+Create only the files you need, with one credential per file. For example, on PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force secrets
+Set-Content -NoNewline secrets/model_api_key 'your-key'
+```
+
+In the ignored project `.env`, set `MODEL_API_KEY_FILE=/run/secrets/model_api_key` (or uncomment the matching example in `.env.example` when making a local `.env` copy). Then start or recreate the service with `docker compose up --build --detach`. Do not also set the matching value variable (such as `MODEL_API_KEY`) in the host `.env`; a file source and a non-empty value source conflict. Keep credentials out of `.env.example`, Compose output, logs, screenshots, and source control. The root `secrets/` directory is ignored by Git. These mounts are customer-controlled files on the self-hosted machine; protect them with appropriate host filesystem permissions and backups.
+
+The Setup UI never displays secret-file paths or values. A mounted credential is available to the backend only through its configured environment variable and file path. The application reads the file as a bounded UTF-8 secret and removes surrounding whitespace. Changing a file requires recreating the container for a reliable refresh. This file-mount path is for the listed model and connector credentials; other settings remain configured through their documented environment variables or Setup.
+
+## Optional workspace sign-in
+
+The control-plane console can enroll a runner for one workspace. To connect this Compose runner, put the following values in the host project's ignored `.env` file before starting it: `SUPPORT_RUNNER_AUTH_ENABLED=true`, `SUPPORT_WORKSPACE_ID`, `SUPPORT_RUNNER_ID`, `SUPPORT_CONTROL_PLANE_API_URL`, `SUPPORT_RUNNER_SESSION_ISSUER`, `SUPPORT_RUNNER_SESSION_JWKS_URI`, `SUPPORT_RUNNER_ALLOWED_HOSTS`, `SUPPORT_RUNNER_ALLOWED_ORIGINS`, and a stable random `SUPPORT_RUNNER_AUDIT_HASH_KEY` of at least 32 bytes. `compose.yaml` passes these values to the container. The identity issuer, JWKS URI, control-plane API URL, runner hostname, and browser origin must match the deployed HTTPS endpoints. Keep the browser and runner origins explicitly allowlisted. The reverse proxy must forward the `Authorization` header to the runner for validation, redact it from access/error logs, and expose only the intended runner paths.
+
+After creating the runner enrollment in the control-plane console, copy its one-time credential directly into the runner's **Setup → Runner connection** field. The runner stores it in the ignored local settings file and uses it for metadata-only heartbeat and audit delivery. Add the support app's HTTPS origin to the control plane's `CONTROL_PLANE_ALLOWED_ORIGINS`, and allow the identity provider's discovery, token, and JWKS endpoints to be called from the browser origin. Keep `SUPPORT_RUNNER_AUTH_ENABLED` off until all identity and origin settings are correct; an enabled but incomplete configuration fails closed at startup. Each installation is bound to one workspace and runner. This experimental path does not provide hosted multi-tenant routing, encrypted browser-to-runner relay, automatic credential renewal, or production deployment hardening.
 
 The Setup screen writes operator settings to `settings.env` inside the named `workflow-state` volume; SQLite workflow state uses that same volume. The container root filesystem stays read-only. Keep the Docker volume within the intended local trust boundary, back it up before upgrades, and use the documented offline SQLite backup/restore procedure.
 
@@ -34,8 +78,8 @@ To build a fresh image after pulling code, run `docker compose build --pull` and
 
 ## Current limits
 
-- The package uses SQLite by default. The optional Postgres runtime store is configured separately and is not wired into this Compose preview.
+- The default Compose command uses SQLite. The optional [`compose.postgres.yaml`](../compose.postgres.yaml) overlay starts a persistent single-host PostgreSQL service for runtime and workflow-definition state; it has not been started or tested against a live engine in this environment.
 - The Setup UI persists its credentials in the local Docker volume. They are not included in the image or committed configuration; protect Docker volume access as local secret access.
-- The workflow-definition registry still uses SQLite, and the app's caches and monitor locks are in process.
-- The app remains unauthenticated and reachable only from the same machine. Do not publish port 8000 on a network interface or expose it through a reverse proxy.
-- This image is an installation preview, not the planned customer runner paired with a hosted control plane. There is no enrollment, heartbeat, secure secret delivery, end-to-end encrypted review, or remote revocation yet.
+- The workflow-definition registry uses SQLite by default. If `SUPPORT_WORKFLOW_DATABASE_URL` is configured for a separate runner deployment, the registry is stored in that Postgres database and imports existing SQLite definitions once into an empty registry; this Compose preview does not configure Postgres. The app's caches and monitor locks remain in process.
+- With the default settings, the app has no sign-in and is reachable only from the same machine. Do not publish port 8000 on a network interface.
+- OIDC authentication, route roles, runner enrollment, heartbeat, and allowlisted audit-metadata delivery are optional experimental features. Audit synchronization sends run/case identifiers and lifecycle decisions, but not ticket text, drafts, evidence, secrets, or outbox lease tokens. Secret delivery, end-to-end encrypted review, remote deployment hardening, automated credential renewal, Postgres backup/restore, and production SLOs remain unimplemented.

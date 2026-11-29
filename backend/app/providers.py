@@ -2,13 +2,44 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from ipaddress import ip_address
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
+
+from .secret_sources import read_secret_from_env
+
+_MAX_MODEL_RESPONSE_BYTES = 1_048_576
+
+
+async def _read_bounded_json(response: httpx.Response) -> object:
+    """Read a provider response with a strict wire-byte ceiling."""
+    headers = response.headers
+    content_length = str(headers.get("content-length", "")).strip()
+    if content_length:
+        if not content_length.isdecimal():
+            raise ProviderError("Model returned an invalid response length.")
+        if int(content_length) > _MAX_MODEL_RESPONSE_BYTES:
+            raise ProviderError("Model response exceeded the configured size limit.")
+
+    content_encoding = str(headers.get("content-encoding", "identity")).strip().lower()
+    if content_encoding not in {"", "identity"}:
+        raise ProviderError("Model response used an unsupported content encoding.")
+
+    body = bytearray()
+    async for chunk in response.aiter_raw(chunk_size=64 * 1024):
+        if len(body) + len(chunk) > _MAX_MODEL_RESPONSE_BYTES:
+            raise ProviderError("Model response exceeded the configured size limit.")
+        body.extend(chunk)
+    try:
+        return json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ProviderError("Model returned an invalid JSON response.") from exc
 
 
 def model_destination_scope(provider: str, base_url: str) -> str:
@@ -17,6 +48,22 @@ def model_destination_scope(provider: str, base_url: str) -> str:
     if provider == "anthropic":
         destination = "https://api.anthropic.com/v1/messages"
     return hashlib.sha256(f"{provider}\0{destination}".encode()).hexdigest()
+
+
+def _max_model_calls_per_run() -> int:
+    try:
+        configured = int(os.getenv("MAX_MODEL_CALLS_PER_RUN", "24"))
+    except ValueError:
+        return 1
+    return max(1, min(40, configured))
+
+
+def _max_model_calls_per_day() -> int:
+    try:
+        configured = int(os.getenv("MAX_MODEL_CALLS_PER_DAY", "500"))
+    except ValueError:
+        return 1
+    return max(1, min(10_000, configured))
 
 
 @dataclass(frozen=True)
@@ -28,6 +75,7 @@ class ProviderConfig:
     timeout: float
     max_calls: int
     external_ticket_consent: bool | None = None
+    max_calls_per_day: int = 500
 
     @classmethod
     def from_env(cls) -> ProviderConfig:
@@ -38,7 +86,7 @@ class ProviderConfig:
         if provider == "openai-compatible" and not base_url and groq_key:
             base_url = "https://api.groq.com/openai/v1"
         groq_endpoint = (urlparse(base_url).hostname or "").casefold() == "api.groq.com"
-        api_key = os.getenv("MODEL_API_KEY", "").strip()
+        api_key = read_secret_from_env("MODEL_API_KEY")
         ollama_cloud_key = os.getenv("OLLAMA_API_KEY", "").strip()
         if (
             not api_key
@@ -67,7 +115,8 @@ class ProviderConfig:
             api_key=api_key,
             base_url=base_url,
             timeout=float(os.getenv("MODEL_TIMEOUT_SECONDS", "30")),
-            max_calls=max(1, min(40, int(os.getenv("MAX_MODEL_CALLS_PER_RUN", "24")))),
+            max_calls=_max_model_calls_per_run(),
+            max_calls_per_day=_max_model_calls_per_day(),
         )
 
     @property
@@ -115,7 +164,7 @@ class ProviderConfig:
     ) -> ProviderConfig | None:
         provider = os.getenv(f"{prefix}_PROVIDER", "").strip().lower()
         model = os.getenv(f"{prefix}_MODEL", "").strip()
-        api_key = os.getenv(f"{prefix}_API_KEY", "").strip()
+        api_key = read_secret_from_env(f"{prefix}_API_KEY")
         base_url = os.getenv(f"{prefix}_BASE_URL", "").strip().rstrip("/")
         if not provider or not model or not api_key:
             return None
@@ -154,6 +203,105 @@ class ProviderConfig:
 
 class ProviderError(RuntimeError):
     pass
+
+
+async def check_provider_connection(config: ProviderConfig) -> dict[str, object]:
+    """Check provider and selected-model availability without sending a prompt."""
+    checked_at = datetime.now(UTC).isoformat()
+    result: dict[str, object] = {
+        "provider": config.provider,
+        "model": config.model,
+        "checked_at": checked_at,
+        "endpoint_reachable": False,
+        "model_available": False,
+        "inference_sent": False,
+        "ticket_content_sent": False,
+    }
+    if config.provider == "demo":
+        return {**result, "status": "ready", "endpoint_reachable": True, "model_available": True}
+    if config.provider == "ollama-local":
+        if not _is_ollama_local_endpoint(config.base_url) or not config.model:
+            return {**result, "status": "misconfigured"}
+        url = f"{config.base_url.rstrip('/')}/api/tags"
+        headers: dict[str, str] = {}
+        trust_env = False
+    elif config.provider == "anthropic":
+        if not config.api_key or not config.model:
+            return {**result, "status": "not_configured"}
+        url = f"https://api.anthropic.com/v1/models/{quote(config.model, safe='')}"
+        headers = {
+            "x-api-key": config.api_key,
+            "anthropic-version": os.getenv("ANTHROPIC_API_VERSION", "2023-06-01"),
+        }
+        trust_env = True
+    elif config.provider == "openai-compatible":
+        if not config.api_key or not config.model or not config.base_url:
+            return {**result, "status": "not_configured"}
+        parsed = urlparse(config.base_url)
+        host = (parsed.hostname or "").casefold()
+        try:
+            address = ip_address(host) if host else None
+        except ValueError:
+            address = None
+        loopback = bool(address and address.is_loopback) or host == "localhost"
+        try:
+            port = parsed.port
+        except ValueError:
+            return {**result, "status": "misconfigured"}
+        if (
+            parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or not parsed.netloc
+            or (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback))
+            or (parsed.scheme == "https" and port not in (None, 443))
+        ):
+            return {**result, "status": "misconfigured"}
+        url = f"{config.base_url.rstrip('/')}/models/{quote(config.model, safe='')}"
+        headers = {"Authorization": f"Bearer {config.api_key}"}
+        trust_env = True
+    else:
+        return {**result, "status": "not_supported"}
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=config.timeout,
+            trust_env=trust_env,
+            follow_redirects=False,
+        ) as client, client.stream(
+            "GET",
+            url,
+            headers={**headers, "Accept-Encoding": "identity"},
+        ) as response:
+            if response.status_code == 404:
+                return {**result, "status": "model_unavailable", "endpoint_reachable": True}
+            if response.status_code in {401, 403}:
+                return {**result, "status": "credentials_rejected", "endpoint_reachable": True}
+            if response.is_error:
+                return {
+                    **result,
+                    "status": "provider_error",
+                    "endpoint_reachable": True,
+                    "http_status": response.status_code,
+                }
+            payload = await _read_bounded_json(response)
+        model_id = payload.get("id") if isinstance(payload, dict) else None
+        if config.provider == "ollama-local":
+            _validate_local_ollama_model(payload, config.model)
+            model_available = True
+        else:
+            model_available = model_id == config.model
+        return {
+            **result,
+            "status": "ready" if model_available else "model_unavailable",
+            "endpoint_reachable": True,
+            "model_available": model_available,
+        }
+    except httpx.HTTPError as exc:
+        return {**result, "status": "unreachable", "error_type": type(exc).__name__}
+    except (ValueError, KeyError, ProviderError):
+        return {**result, "status": "invalid_response", "endpoint_reachable": True}
 
 
 def _is_loopback_endpoint(base_url: str) -> bool:
@@ -260,50 +408,54 @@ async def _post_with_rate_limit_retry(
     *,
     headers: dict[str, str],
     json: dict[str, object],
-) -> httpx.Response:
+) -> object:
     request_body = json
     rate_limit_retries = 0
     schema_retries = 0
     for _ in range(5):
-        response = await client.post(url, headers=headers, json=request_body)
-        status = getattr(response, "status_code", 200)
-        if status == 429 and rate_limit_retries < 2:
-            await asyncio.sleep(_rate_limit_delay(response, rate_limit_retries))
-            rate_limit_retries += 1
-            continue
-        if status == 400 and schema_retries < 2:
-            try:
-                body = response.json()
-                error = body.get("error", {}) if isinstance(body, dict) else {}
-                invalid_schema_output = (
-                    isinstance(error, dict)
-                    and error.get("code") == "json_validate_failed"
-                    and isinstance(request_body.get("response_format"), dict)
-                    and request_body["response_format"].get("type") == "json_schema"
-                )
-            except (AttributeError, TypeError, ValueError):
-                invalid_schema_output = False
-            if invalid_schema_output:
-                retry_body = dict(request_body)
-                messages = request_body.get("messages")
-                if isinstance(messages, list):
-                    retry_messages = [
-                        dict(item) for item in messages if isinstance(item, dict)
-                    ]
-                    if retry_messages and isinstance(
-                        retry_messages[0].get("content"), str
-                    ):
-                        retry_messages[0]["content"] += (
-                            " Return every required field in the response schema; "
-                            "include empty arrays instead of omitting fields."
-                        )
-                    retry_body["messages"] = retry_messages
-                request_body = retry_body
-                schema_retries += 1
+        async with client.stream(
+            "POST",
+            url,
+            headers={**headers, "Accept-Encoding": "identity"},
+            json=request_body,
+        ) as response:
+            status = response.status_code
+            if status == 429 and rate_limit_retries < 2:
+                await asyncio.sleep(_rate_limit_delay(response, rate_limit_retries))
+                rate_limit_retries += 1
                 continue
-        response.raise_for_status()
-        return response
-    response.raise_for_status()
+            if status == 400 and schema_retries < 2:
+                try:
+                    body = await _read_bounded_json(response)
+                    error = body.get("error", {}) if isinstance(body, dict) else {}
+                    invalid_schema_output = (
+                        isinstance(error, dict)
+                        and error.get("code") == "json_validate_failed"
+                        and isinstance(request_body.get("response_format"), dict)
+                        and request_body["response_format"].get("type") == "json_schema"
+                    )
+                except (ProviderError, TypeError, ValueError):
+                    invalid_schema_output = False
+                if invalid_schema_output:
+                    retry_body = dict(request_body)
+                    messages = request_body.get("messages")
+                    if isinstance(messages, list):
+                        retry_messages = [
+                            dict(item) for item in messages if isinstance(item, dict)
+                        ]
+                        if retry_messages and isinstance(
+                            retry_messages[0].get("content"), str
+                        ):
+                            retry_messages[0]["content"] += (
+                                " Return every required field in the response schema; "
+                                "include empty arrays instead of omitting fields."
+                            )
+                        retry_body["messages"] = retry_messages
+                    request_body = retry_body
+                    schema_retries += 1
+                    continue
+            response.raise_for_status()
+            return await _read_bounded_json(response)
     raise ProviderError("Model retry budget was exhausted.")
 
 
@@ -373,12 +525,22 @@ async def generate(
             follow_redirects=False,
         ) as client:
             if config.provider == "ollama-local":
-                model_list = await client.get(f"{config.base_url.rstrip('/')}/api/tags")
-                model_list.raise_for_status()
-                _validate_local_ollama_model(model_list.json(), config.model)
-                response = await client.post(
+                async with client.stream(
+                    "GET",
+                    f"{config.base_url.rstrip('/')}/api/tags",
+                    headers={"Accept-Encoding": "identity"},
+                ) as model_list:
+                    model_list.raise_for_status()
+                    _validate_local_ollama_model(
+                        await _read_bounded_json(model_list), config.model
+                    )
+                async with client.stream(
+                    "POST",
                     f"{config.base_url.rstrip('/')}/api/chat",
-                    headers={"content-type": "application/json"},
+                    headers={
+                        "content-type": "application/json",
+                        "Accept-Encoding": "identity",
+                    },
                     json={
                         "model": config.model,
                         "stream": False,
@@ -388,9 +550,9 @@ async def generate(
                         ],
                         "options": {"temperature": 0.2},
                     },
-                )
-                response.raise_for_status()
-                return _ollama_text(response.json())
+                ) as response:
+                    response.raise_for_status()
+                    return _ollama_text(await _read_bounded_json(response))
             if config.provider == "anthropic":
                 response = await _post_with_rate_limit_retry(
                     client,
@@ -409,8 +571,7 @@ async def generate(
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
-                response.raise_for_status()
-                return _anthropic_text(response.json())
+                return _anthropic_text(response)
 
             if config.provider == "openai-compatible" and config.base_url:
                 request_body: dict[str, object] = {
@@ -457,8 +618,7 @@ async def generate(
                     headers={"Authorization": f"Bearer {config.api_key}"},
                     json=request_body,
                 )
-                response.raise_for_status()
-                return _openai_compatible_text(response.json())
+                return _openai_compatible_text(response)
     except (httpx.HTTPError, KeyError, ValueError) as exc:
         raise ProviderError(f"Model request failed: {type(exc).__name__}") from exc
     raise ProviderError(

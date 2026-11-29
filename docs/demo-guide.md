@@ -4,7 +4,7 @@ This guide walks through a synthetic request and the review workflow in four to 
 
 ## Prepare
 
-1. Follow the local setup in the [README](../README.md) and open the app at `http://127.0.0.1:8000`.
+1. Follow the existing-environment setup in the [README](../README.md). To start an isolated synthetic demo without loading saved connectors, run `python backend/scripts/run_demo.py` from the repository root. It binds to loopback, clears inherited model/ITSM/runner credentials and mounted-secret file paths, and uses its own SQLite database under the ignored `.local/demo` folder; it does not install dependencies. For a completely separate run that leaves existing demo data alone, pass `--state-directory .local/demo-review` (or another empty directory). It uses port 8000 or prints the next available loopback port if 8000 is occupied; open the printed URL.
 2. Keep `MODEL_PROVIDER=demo` for a credential-free walkthrough. Demo mode makes no model calls; its candidate text, verifier note, reviewer scores, and optional council cards are labeled or documented as simulated.
 3. For a live-model demonstration, configure an approved provider locally and use only the bundled synthetic tickets. Live inference on a Jira ticket is blocked until `ALLOW_EXTERNAL_TICKET_INFERENCE=true` is explicitly set. Never show `.env` or provider credentials on screen.
 4. Use a synthetic JSM test project if demonstrating the connector. Select only operator-approved local guidance. Keep automatic triage disabled unless the demonstration specifically needs it; it creates review-only workflows and never sends replies.
@@ -33,7 +33,7 @@ If demonstrating the live model council, configure two distinct proposer profile
 
 Inspect the verifier findings, evidence IDs, reviewer scores, and any revision. A low-scoring live draft can receive one bounded revision and then be checked again. If you edit the draft yourself, the verifier and reviewers run again, the approval version advances, and a fresh approval is required. The 9/10 gate cannot be overridden by an approval click.
 
-For a connected JSM test request, approve the exact draft first, then show the separate public-reply action. The connector refreshes the request and checks that it still matches the immutable ticket snapshot from the run. It does not retry an uncertain comment write automatically.
+For a connected JSM test request, approve the exact draft first, then show the separate public-reply action. The connector refreshes the request and checks that it still matches the immutable ticket snapshot from the run. It does not retry an uncertain comment write automatically. If Jira may have accepted the comment but the runner could not record the response, inspect the Jira request, copy the actual comment ID, and use the authorized reconciliation action. The runner performs a read-only Jira lookup and only records success if that comment is public, has the exact approved text, and was created after the recorded attempt. It never sends another comment, even if the ticket's status or priority has since changed.
 
 ### 4:00 — Close the loop
 
@@ -57,7 +57,7 @@ These labels are provisional routing suggestions from deterministic demo rules. 
 ## Be precise about current limits
 
 - The Jira connector is a local, single-operator prototype using a configured API token; it is not the distributable OAuth app required for a company pilot.
-- Approval/run records and Jira monitor checkpoints persist in local SQLite. Restart recovery is single-process only; there are no distributed leases, and an interrupted public comment still requires a manual Jira check before retrying.
+- Approval/run records and Jira monitor checkpoints persist in SQLite by default. Optional Postgres adds durable workspace-scoped claims for selected run, review, auto-triage, and Jira monitor operations, but the full runner API is still not safe for multiple workers because some caches and monitor state remain process-local. A matching private checkpoint can resume an interrupted workflow to human review without repeating completed model work; approval and publication are never resumed automatically. For an uncertain Jira comment, an authorized approver can reconcile the exact public comment after a read-only Jira lookup; the runner does not send a second comment. Postgres migration and concurrency behavior still need a live service-backed run.
 - The GitHub code-change path is not implemented yet. The target repository, allowed code paths, and validation commands are waiting for the operator's specification. The intended next path is a reviewable patch, verified run, dedicated branch, then a separate human commit approval.
 - The optional model council and live workflow depend on configured model access and can add latency and cost.
 

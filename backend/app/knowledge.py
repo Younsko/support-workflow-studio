@@ -4,13 +4,20 @@ import hashlib
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from .confluence import (
     ConfluenceAdapter,
+    ConfluenceConfig,
     ConfluenceConfigurationError,
     ConfluenceRequestError,
     configured_confluence,
+)
+from .connector_sdk import (
+    ConnectorRegistrationError,
+    KnowledgeSourceAdapter,
+    KnowledgeSourceRegistry,
 )
 
 MAX_FILES = 200
@@ -89,6 +96,30 @@ class KnowledgeRequestError(RuntimeError):
     pass
 
 
+KNOWLEDGE_CONNECTORS = KnowledgeSourceRegistry()
+
+
+def _create_confluence_adapter(configuration: object | None) -> KnowledgeSourceAdapter:
+    if not isinstance(configuration, ConfluenceConfig):
+        raise KnowledgeConfigurationError(
+            "Confluence connector configuration has an unsupported type."
+        )
+    return ConfluenceAdapter(configuration)
+
+
+KNOWLEDGE_CONNECTORS.register("confluence-cloud", _create_confluence_adapter)
+
+
+def create_knowledge_adapter(
+    provider_id: str, configuration: object | None = None
+) -> KnowledgeSourceAdapter:
+    """Construct a registered, contract-checked knowledge adapter."""
+    try:
+        return KNOWLEDGE_CONNECTORS.create(provider_id, configuration)
+    except ConnectorRegistrationError as exc:
+        raise KnowledgeConfigurationError(str(exc)) from exc
+
+
 def _configured_directory() -> str:
     return os.getenv("KNOWLEDGE_DIR", "").strip()
 
@@ -134,12 +165,23 @@ def _approved_source_paths(root: Path) -> list[PurePosixPath]:
                 f"{APPROVAL_MANIFEST} contains an invalid approval record."
             )
         source_path = value.get("path")
+        approved_at = value.get("approved_at")
+        approved_at_is_timezone_aware = False
+        if isinstance(approved_at, str):
+            try:
+                timestamp = datetime.fromisoformat(
+                    approved_at[:-1] + "+00:00" if approved_at.endswith("Z") else approved_at
+                )
+                approved_at_is_timezone_aware = (
+                    timestamp.tzinfo is not None and timestamp.utcoffset() is not None
+                )
+            except ValueError:
+                pass
         approval_fields = (
             value.get("approval_status") == "approved",
             isinstance(value.get("owner_ref"), str)
             and bool(value["owner_ref"].strip()),
-            isinstance(value.get("approved_at"), str)
-            and bool(value["approved_at"].strip()),
+            approved_at_is_timezone_aware,
             isinstance(value.get("approval_evidence_ref"), str)
             and bool(value["approval_evidence_ref"].strip()),
         )
@@ -229,8 +271,12 @@ def _read_local_sources(directory: str) -> list[dict[str, str]]:
     return sources
 
 
-def knowledge_status() -> dict[str, object]:
-    provider = os.getenv("KNOWLEDGE_PROVIDER", "local").strip().lower() or "local"
+def knowledge_status(
+    directory: str | None = None, *, provider_id: str | None = None
+) -> dict[str, object]:
+    provider = (
+        os.getenv("KNOWLEDGE_PROVIDER", "local") if provider_id is None else provider_id
+    ).strip().lower() or "local"
     if provider == "confluence":
         if os.getenv("PRIVATE_LOCAL_MODE", "false").strip().lower() in {"1", "true", "yes"}:
             return {
@@ -283,7 +329,7 @@ def knowledge_status() -> dict[str, object]:
             "source_count": 0,
             "message": "The selected knowledge provider is unsupported.",
         }
-    directory = _configured_directory()
+    directory = _configured_directory() if directory is None else directory.strip()
     if not directory:
         return {
             "mode": "synthetic",
@@ -315,9 +361,7 @@ def knowledge_status() -> dict[str, object]:
     }
 
 
-def retrieve(query: str) -> list[dict[str, str]]:
-    directory = _configured_directory()
-    sources = _read_local_sources(directory) if directory else KNOWLEDGE
+def _rank_sources(query: str, sources: list[dict[str, str]]) -> list[dict[str, str]]:
     tokens = {
         token
         for token in re.findall(r"[\w-]{3,}", query.lower())
@@ -337,6 +381,17 @@ def retrieve(query: str) -> list[dict[str, str]]:
     best = relevance(ranked[0]) if ranked else 0
     minimum = max(1, (best * 3 + 3) // 4)
     return [dict(item) for item in ranked[:2] if relevance(item) >= minimum]
+
+
+def retrieve(query: str) -> list[dict[str, str]]:
+    directory = _configured_directory()
+    sources = _read_local_sources(directory) if directory else KNOWLEDGE
+    return _rank_sources(query, sources)
+
+
+def retrieve_synthetic(query: str) -> list[dict[str, str]]:
+    """Search only the bundled fictional knowledge set, ignoring live config."""
+    return _rank_sources(query, KNOWLEDGE)
 
 
 async def retrieve_configured(query: str) -> list[dict[str, str]]:
@@ -365,6 +420,7 @@ async def retrieve_configured(query: str) -> list[dict[str, str]]:
             "Confluence ticket-search consent is missing for the current site and space selection."
         )
     try:
-        return await ConfluenceAdapter(config).search(query)
+        adapter = create_knowledge_adapter("confluence-cloud", config)
+        return await adapter.search(query)
     except ConfluenceRequestError as exc:
         raise KnowledgeRequestError(str(exc)) from exc

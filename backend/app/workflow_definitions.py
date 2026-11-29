@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -40,6 +41,11 @@ SUPPORTED_NODE_TYPES = frozenset(
 )
 
 APPROVAL_ROLES = frozenset({"Owner", "Admin", "Approver"})
+SUPPORT_LEVEL_CONDITIONS = frozenset(
+    {"support_level:N1", "support_level:N2", "support_level:N3", "support_level:N3+"}
+)
+SYNTHETIC_TICKET_CONNECTION_REF = "synthetic-ticket-source"
+SYNTHETIC_KNOWLEDGE_SOURCE_REF = "synthetic-approved-knowledge"
 CONFIG_KEYS_BY_NODE: dict[str, frozenset[str]] = {
     "ticket.trigger": frozenset({"connection_ref"}),
     "ticket.normalize": frozenset(),
@@ -52,7 +58,26 @@ CONFIG_KEYS_BY_NODE: dict[str, frozenset[str]] = {
     "review.human_approval": frozenset({"required_role"}),
     "itsm.publish": frozenset({"connection_ref", "operation"}),
 }
-SUPPORTED_AGENT_TOOLS = frozenset({"knowledge.search", "ticket.read"})
+SUPPORTED_AGENT_TOOLS = frozenset({"knowledge.search"})
+SUPPORTED_AGENT_PROVIDERS = frozenset(
+    {"demo", "ollama-local", "openai-compatible", "anthropic"}
+)
+MAX_AGENT_ROLE_LENGTH = 80
+MAX_AGENT_INSTRUCTIONS_LENGTH = 240
+MAX_AGENT_MODEL_REF_LENGTH = 200
+_INLINE_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+    re.compile(r"(?i)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(
+        r"(?i)\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|"
+        r"client[_ -]?secret|password|passwd|bearer|secret)\b\s*[:=]\s*"
+        r"[\"']?[^\s\"'<>]{8,}"
+    ),
+)
 
 
 class WorkflowNode(BaseModel):
@@ -70,6 +95,12 @@ class WorkflowConnection(BaseModel):
     id: str = Field(min_length=1, max_length=100)
     source: str = Field(min_length=1, max_length=80)
     target: str = Field(min_length=1, max_length=80)
+    condition: Literal[
+        "support_level:N1",
+        "support_level:N2",
+        "support_level:N3",
+        "support_level:N3+",
+    ] | None = None
 
 
 class WorkflowDefinition(BaseModel):
@@ -127,6 +158,13 @@ def validate_workflow(definition: WorkflowDefinition) -> list[WorkflowIssue]:
     """Return all deterministic graph and node-configuration issues."""
 
     issues: list[WorkflowIssue] = []
+    if _contains_inline_secret(definition.name):
+        issues.append(
+            WorkflowIssue(
+                "inline_secret",
+                "Workflow text appears to contain an inline credential; store credentials in the runner connection settings.",
+            )
+        )
     by_id: dict[str, WorkflowNode] = {}
     duplicate_node_ids: set[str] = set()
 
@@ -147,6 +185,14 @@ def validate_workflow(definition: WorkflowDefinition) -> list[WorkflowIssue]:
                 WorkflowIssue(
                     "unknown_node_type",
                     f"Node type '{node.type}' is not supported.",
+                    node_id=node.id,
+                )
+            )
+        if _contains_inline_secret(node.name) or _contains_inline_secret(node.config):
+            issues.append(
+                WorkflowIssue(
+                    "inline_secret",
+                    "Workflow text appears to contain an inline credential; store credentials in the runner connection settings.",
                     node_id=node.id,
                 )
             )
@@ -220,8 +266,48 @@ def validate_workflow(definition: WorkflowDefinition) -> list[WorkflowIssue]:
                     connection_id=connection.id,
                 )
             )
+        if connection.condition is not None and (
+            not source_exists
+            or not target_exists
+            or by_id[connection.source].type != "knowledge.search"
+            or by_id[connection.target].type != "ai.agent"
+        ):
+            issues.append(
+                WorkflowIssue(
+                    "invalid_support_routing",
+                    "Support-level conditions are allowed only from knowledge search to an AI agent.",
+                    connection_id=connection.id,
+                )
+            )
         adjacency[connection.source].add(connection.target)
         reverse[connection.target].add(connection.source)
+
+    conditional_connections = [
+        connection for connection in definition.connections if connection.condition is not None
+    ]
+    if conditional_connections:
+        conditions = [connection.condition for connection in conditional_connections]
+        sources = {connection.source for connection in conditional_connections}
+        targets = [connection.target for connection in conditional_connections]
+        if (
+            len(sources) != 1
+            or len(set(conditions)) != len(SUPPORT_LEVEL_CONDITIONS)
+            or set(conditions) != SUPPORT_LEVEL_CONDITIONS
+            or len(set(targets)) != len(SUPPORT_LEVEL_CONDITIONS)
+            or any(
+                connection.source not in by_id
+                or connection.target not in by_id
+                or by_id[connection.source].type != "knowledge.search"
+                or by_id[connection.target].type != "ai.agent"
+                for connection in conditional_connections
+            )
+        ):
+            issues.append(
+                WorkflowIssue(
+                    "incomplete_support_routing",
+                    "A support-level route must define exactly one AI-agent path for N1, N2, N3, and N3+.",
+                )
+            )
 
     if not duplicate_node_ids:
         cycle = _find_cycle(adjacency)
@@ -267,6 +353,19 @@ def validate_workflow(definition: WorkflowDefinition) -> list[WorkflowIssue]:
             )
 
     return issues
+
+
+def _contains_inline_secret(value: Any) -> bool:
+    if isinstance(value, str):
+        return any(pattern.search(value) is not None for pattern in _INLINE_SECRET_PATTERNS)
+    if isinstance(value, dict):
+        return any(
+            _contains_inline_secret(key) or _contains_inline_secret(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_inline_secret(item) for item in value)
+    return False
 
 
 def publish_workflow(
@@ -317,7 +416,7 @@ def _validate_node_config(node: WorkflowNode) -> list[WorkflowIssue]:
 
     if node.type == "review.human_approval":
         role = node.config.get("required_role", "Approver")
-        if role not in APPROVAL_ROLES:
+        if not isinstance(role, str) or role not in APPROVAL_ROLES:
             issues.append(
                 WorkflowIssue(
                     "invalid_approval_role",
@@ -325,13 +424,24 @@ def _validate_node_config(node: WorkflowNode) -> list[WorkflowIssue]:
                     node_id=node.id,
                 )
             )
-    if node.type == "itsm.publish" and node.config.get("operation") not in {
-        "public_reply"
-    }:
+    operation = node.config.get("operation")
+    connection_ref = node.config.get("connection_ref")
+    allowed_operations = (
+        {"approval_only"}
+        if connection_ref == "servicenow"
+        else {"simulate_only"}
+        if connection_ref == SYNTHETIC_TICKET_CONNECTION_REF
+        # Generic connection references remain editable; the executor compiler
+        # later binds only configured provider IDs and supported operations.
+        else {"public_reply"}
+    )
+    if node.type == "itsm.publish" and (
+        not isinstance(operation, str) or operation not in allowed_operations
+    ):
         issues.append(
             WorkflowIssue(
                 "unsafe_publish_operation",
-                "The only supported ITSM publish operation is public_reply.",
+                "The only supported ITSM publish operation is public_reply for Jira; ServiceNow drafts may use approval_only and synthetic tests may use simulate_only.",
                 node_id=node.id,
             )
         )
@@ -378,6 +488,52 @@ def _validate_node_config(node: WorkflowNode) -> list[WorkflowIssue]:
                 )
             )
     if node.type == "ai.agent":
+        role = node.config.get("role")
+        if not isinstance(role, str) or not 1 <= len(role.strip()) <= MAX_AGENT_ROLE_LENGTH:
+            issues.append(
+                WorkflowIssue(
+                    "invalid_agent_role",
+                    "Agent role must contain 1–80 non-blank characters.",
+                    node_id=node.id,
+                )
+            )
+        instructions = node.config.get("instructions")
+        if (
+            not isinstance(instructions, str)
+            or not 1 <= len(instructions.strip()) <= MAX_AGENT_INSTRUCTIONS_LENGTH
+        ):
+            issues.append(
+                WorkflowIssue(
+                    "invalid_agent_instructions",
+                    "Agent instructions must contain 1–240 non-blank characters.",
+                    node_id=node.id,
+                )
+            )
+        model_ref = node.config.get("model_ref")
+        if (
+            not isinstance(model_ref, str)
+            or not model_ref.strip()
+            or len(model_ref) > MAX_AGENT_MODEL_REF_LENGTH
+        ):
+            issues.append(
+                WorkflowIssue(
+                    "invalid_agent_model_ref",
+                    "Agent model reference must contain 1–200 characters.",
+                    node_id=node.id,
+                )
+            )
+        provider = node.config.get("provider")
+        if provider not in (None, "") and (
+            not isinstance(provider, str)
+            or provider not in SUPPORTED_AGENT_PROVIDERS
+        ):
+            issues.append(
+                WorkflowIssue(
+                    "unsupported_agent_provider",
+                    "Agent provider must use a supported provider identifier.",
+                    node_id=node.id,
+                )
+            )
         tools = node.config.get("allowed_tools", [])
         if not isinstance(tools, list) or any(
             not isinstance(tool, str) or tool not in SUPPORTED_AGENT_TOOLS

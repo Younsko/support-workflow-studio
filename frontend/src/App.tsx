@@ -10,6 +10,9 @@ import WorkflowBuilder from './WorkflowBuilder'
 import RunWorkflowMap from './RunWorkflowMap'
 import SetupPanel from './SetupPanel'
 import { translate, type AppLocale } from './i18n'
+import { apiFetch, bootstrapRunnerAuth, RUNNER_AUTH_REQUIRED_EVENT, signInToRunner, signOutRunnerAuth, type RunnerAuthSnapshot } from './runnerAuth'
+import { WorkspaceRequestGate } from './workspaceRequestGate'
+import { appSectionFromHash, appSectionHash, type AppSection } from './sectionNavigation'
 
 type SupportCase = {
   id: string; title: string; requester: string; channel: string; created_at: string
@@ -23,40 +26,68 @@ type CouncilOption = { label: string; proposal: string; score: number; rationale
   type PlanReview = { round: number; origin: 'architect' | 'deterministic_fallback'; critic_score: number; score: number; verdict: 'pass' | 'revise' | 'stop'; plan: string[]; findings: string[]; missing_checks: string[]; deterministic_findings: string[] }
 type Run = {
   id: string; case_id: string; status: string; provider_mode: string; model_name: string
-  started_at: string; elapsed_ms: number; score: number; rounds: number; revision_count: number; human_edited: boolean; approval_version: number; candidate_count: number
+  started_at: string; elapsed_ms: number; score: number; rounds: number; model_calls: number; revision_count: number; human_edited: boolean; approval_version: number; candidate_count: number
   category: string; urgency: string; support_level: string; support_route_reason: string; confidence: number; evidence: { id: string; title: string; excerpt: string; category?: string; source_version?: string; last_modified?: string; space_key?: string }[]
   plan: string[]; plan_reviews: PlanReview[]; draft: string; verifier_findings: string[]; reviewer_findings: Finding[]; work_lanes: WorkLane[]; council_options: CouncilOption[]; stages: Stage[]; human_decision?: string | null
   ticket_comment_published: boolean; ticket_comment_id?: string | null; ticket_comment_outcome: string
   workflow_id?: string | null; workflow_version?: number | null; workflow_content_hash?: string | null; workflow_node_ids?: string[]
+  execution_mode: 'standard' | 'synthetic_test'
 }
 type RunAuditEvent = {
   sequence: number; event_id: string; run_id: string; case_id: string
-  event_type: 'workflow.started' | 'draft.edited' | 'decision.approved' | 'decision.rejected' | 'publish.attempted' | 'publish.succeeded' | 'publish.failed' | 'publish.unknown'
+  event_type: 'workflow.started' | 'draft.edited' | 'model.review_failed' | 'model.review_unknown' | 'decision.approved' | 'decision.rejected' | 'publish.attempted' | 'publish.succeeded' | 'publish.failed' | 'publish.unknown' | 'publish.simulated'
   occurred_at: string; from_status?: string; to_status?: string
-  decision_version?: number; score?: number; outcome?: string
+  decision_version?: number; score?: number; outcome?: string; model_calls_delta?: number
 }
 type ExecutionStep = {
   run_id: string; attempt: number; ordinal: number; stage_id: string
   status: string; elapsed_ms: number; recorded_at: string
 }
-type Health = { status: string; provider_mode: string; provider: string; model: string; credentials_configured: boolean; private_local_mode: boolean }
-type WorkspaceMetrics = { open_cases: number; total_cases: number; workflow_runs: number; live_model_runs: number; drafts_passing_gate: number; reviewer_approved_runs: number; reviewer_edited_runs: number; reviewer_rejected_runs: number; public_replies_published: number; median_triage_seconds: number | null }
+type RunTimelineItem = {
+  key: string; kind: 'stage' | 'event'; occurredAt: string; sequence: number
+  title: string; status?: string; detail?: string; elapsedMs?: number; attempt?: number
+  event?: RunAuditEvent
+}
+type Health = { status: string; provider_mode: string; provider: string; model: string; credentials_configured: boolean; external_ticket_inference_required: boolean; private_local_mode: boolean }
+type WorkspaceMetrics = { open_cases: number; total_cases: number; workflow_runs: number; live_model_runs: number; live_model_calls: number; drafts_passing_gate: number; reviewer_approved_runs: number; reviewer_edited_runs: number; reviewer_rejected_runs: number; public_replies_published: number; median_triage_seconds: number | null }
 type ProductSignal = { category: string; cases: { id: string; title: string; source: string; confidence: number }[] }
 type KnowledgeStatus = { mode: string; configured: boolean; available: boolean; source_count: number; message: string }
 type JiraMonitor = { enabled: boolean; last_poll_at: string | null; last_error: string | null; new_cases_seen: number; auto_triaged_count: number; auto_triage_deferred: number; retry_pending_count: number; page_cap_reached: boolean; auto_triage_enabled: boolean; interval_seconds: number }
-type Integrations = { private_local_mode: boolean; itsm_provider: string; jira_configured: boolean; github_configured: boolean; knowledge: KnowledgeStatus; jira_monitor: JiraMonitor }
+type Integrations = { private_local_mode: boolean; itsm_provider: string; jira_configured: boolean; servicenow_configured: boolean; servicenow_public_reply_enabled: false; github_configured: boolean; external_ticket_inference_allowed?: boolean; knowledge: KnowledgeStatus; jira_monitor: JiraMonitor }
 const API = '/api'
+const workspaceRequestGate = new WorkspaceRequestGate()
+
+class WorkspaceRequestInvalidated extends Error {
+  constructor() { super('The workspace session ended while a request was running.') }
+}
+
+function invalidateWorkspaceRequests(): void {
+  workspaceRequestGate.invalidate()
+}
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API}${path}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-  })
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}))
-    throw new Error(body.detail || `Request failed (${response.status})`)
+  const lease = workspaceRequestGate.begin()
+  try {
+    const response = await apiFetch(`${API}${path}`, {
+      ...init,
+      signal: lease.controller.signal,
+      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    })
+    if (!workspaceRequestGate.isCurrent(lease)) throw new WorkspaceRequestInvalidated()
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}))
+      if (!workspaceRequestGate.isCurrent(lease)) throw new WorkspaceRequestInvalidated()
+      throw new Error(body.detail || `Request failed (${response.status})`)
+    }
+    const result = await response.json() as T
+    if (!workspaceRequestGate.isCurrent(lease)) throw new WorkspaceRequestInvalidated()
+    return result
+  } catch (error) {
+    if (!workspaceRequestGate.isCurrent(lease)) throw new WorkspaceRequestInvalidated()
+    throw error
+  } finally {
+    workspaceRequestGate.finish(lease)
   }
-  return response.json() as Promise<T>
 }
 
 const priorityColor = (priority: string) => priority.toLowerCase() === 'urgent' ? 'urgent' : priority.toLowerCase() === 'high' ? 'high' : 'normal'
@@ -68,6 +99,20 @@ const cleanBriefField = (value: string, maxLength = 160) => value
 
 export default function App() {
   const [locale, setLocale] = useState<AppLocale>(() => window.localStorage.getItem('support-workflow-locale') === 'fr' ? 'fr' : 'en')
+  const [runnerAuth, setRunnerAuth] = useState<{ status: 'loading' } | { status: 'ready'; snapshot: RunnerAuthSnapshot }>({ status: 'loading' })
+  const [authActionError, setAuthActionError] = useState('')
+  const appReady = runnerAuth.status === 'ready' && !runnerAuth.snapshot.error && (!runnerAuth.snapshot.enabled || runnerAuth.snapshot.authenticated)
+  const authSnapshot = runnerAuth.status === 'ready' ? runnerAuth.snapshot : null
+  const activeRole = authSnapshot?.role
+  const canOperate = !authSnapshot?.enabled || ['Owner', 'Admin', 'Builder', 'Operator'].includes(activeRole ?? '')
+  const canEditWorkflow = !authSnapshot?.enabled || ['Owner', 'Admin', 'Builder'].includes(activeRole ?? '')
+  const canApprove = !authSnapshot?.enabled || ['Owner', 'Admin', 'Approver'].includes(activeRole ?? '')
+  const canManageConnections = !authSnapshot?.enabled || ['Owner', 'Admin'].includes(activeRole ?? '')
+  const roleLabel = activeRole
+    ? locale === 'fr'
+      ? ({ Owner: 'Propriétaire', Admin: 'Administrateur', Builder: 'Concepteur', Operator: 'Opérateur', Approver: 'Approbateur', Viewer: 'Lecteur' } as Record<string, string>)[activeRole] ?? activeRole
+      : activeRole
+    : locale === 'fr' ? 'Opérateur local' : 'Local operator'
   const tr = (value: string) => translate(locale, value)
   const [cases, setCases] = useState<SupportCase[]>([])
   const [selectedId, setSelectedId] = useState('SUP-4821')
@@ -81,7 +126,13 @@ export default function App() {
   const [metrics, setMetrics] = useState<WorkspaceMetrics | null>(null)
   const [productSignals, setProductSignals] = useState<ProductSignal[]>([])
   const [integrations, setIntegrations] = useState<Integrations | null>(null)
-  const [activeSection, setActiveSection] = useState<'workflow' | 'inbox' | 'signals'>('workflow')
+  const [activeSection, setActiveSection] = useState<AppSection>(() => appSectionFromHash(window.location.hash))
+  const [focusInboxWorkbench, setFocusInboxWorkbench] = useState(false)
+  const navigateToSection = (section: AppSection) => {
+    const hash = appSectionHash(section)
+    if (window.location.hash !== hash) window.history.pushState(null, '', `${window.location.pathname}${window.location.search}${hash}`)
+    setActiveSection(section)
+  }
   const [copiedSignal, setCopiedSignal] = useState<string | null>(null)
   const [signalCopyError, setSignalCopyError] = useState('')
   const [running, setRunning] = useState(false)
@@ -93,39 +144,146 @@ export default function App() {
   const [councilEnabled, setCouncilEnabled] = useState(false)
   const [draft, setDraft] = useState('')
   const [showIntake, setShowIntake] = useState(false)
-  const [showSetup, setShowSetup] = useState(false)
+  const [showSetup, setShowSetup] = useState(() => new URLSearchParams(window.location.search).get('view') === 'setup')
+  const [returnToSetupAfterWorkflow, setReturnToSetupAfterWorkflow] = useState(false)
+  const [setupInitialStep, setSetupInitialStep] = useState(0)
   const [setupRevision, setSetupRevision] = useState(0)
   const [intake, setIntake] = useState({ title: '', requester: '', body: '', impact: 'Unknown impact' })
   const [decisionBusy, setDecisionBusy] = useState(false)
+  const [reconcileCommentId, setReconcileCommentId] = useState('')
+  const [reconcileConfirmed, setReconcileConfirmed] = useState(false)
   const publishedRunIdempotencyKey = useRef<string | null>(null)
   const selected = cases.find((item) => item.id === selectedId)
   const executionSteps = executionRecord && executionRecord.runId === run?.id ? executionRecord.steps : []
-  const latestExecutionAttempt = executionSteps.reduce((latest, step) => Math.max(latest, step.attempt), 0)
-  const latestExecutionSteps = new Map(
-    executionSteps.filter((step) => step.attempt === latestExecutionAttempt).map((step) => [step.ordinal, step]),
-  )
-const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
+  function clearRunnerWorkspace(message?: string) {
+    invalidateWorkspaceRequests()
+    signOutRunnerAuth()
+    setCases([])
+    setSelectedId('')
+    setRun(null)
+    setExecutionRecord(null)
+    setRunAuditEvents([])
+    setRunAuditError(false)
+    setRunAuditLoading(false)
+    setRunAuditRefresh(0)
+    setHealth(null)
+    setMetrics(null)
+    setProductSignals([])
+    setIntegrations(null)
+    navigateToSection('workflow')
+    setCopiedSignal(null)
+    setSignalCopyError('')
+    setRunning(false)
+    setSyncing(false)
+    setLastQueueSync(null)
+    setError('')
+    setQuery('')
+    setDraft('')
+    setShowIntake(false)
+    setShowSetup(false)
+    setIntake({ title: '', requester: '', body: '', impact: 'Unknown impact' })
+    setDecisionBusy(false)
+    setReconcileCommentId('')
+    setReconcileConfirmed(false)
+    setAuthActionError(message ?? '')
+    setRunnerAuth({ status: 'ready', snapshot: { enabled: true, authenticated: false } })
+  }
+  const runTimeline = useMemo<RunTimelineItem[]>(() => {
+    if (!run) return []
+    const stages = executionSteps.map((step) => {
+      const stage = run.stages[step.ordinal]
+      return {
+        key: `stage-${step.attempt}-${step.ordinal}-${step.recorded_at}`,
+        kind: 'stage' as const,
+        occurredAt: step.recorded_at,
+        sequence: step.ordinal,
+        title: stage?.id === step.stage_id ? stage.label : step.stage_id,
+        status: step.status,
+        detail: stage?.id === step.stage_id ? stage.detail : undefined,
+        elapsedMs: step.elapsed_ms,
+        attempt: step.attempt,
+      }
+    })
+    const events = runAuditEvents.map((event) => ({
+      key: `event-${event.event_id}`,
+      kind: 'event' as const,
+      occurredAt: event.occurred_at,
+      sequence: event.sequence,
+      title: event.event_type,
+      event,
+    }))
+    return [...stages, ...events].sort((left, right) => {
+      const timeDifference = Date.parse(left.occurredAt) - Date.parse(right.occurredAt)
+      return Number.isNaN(timeDifference) || timeDifference === 0
+        ? left.sequence - right.sequence
+        : timeDifference
+    })
+  }, [run, executionSteps, runAuditEvents])
+const externalTicketKnowledgeReady = !['jira-service-management', 'servicenow'].includes(selected?.source || '') || (
   ['local', 'confluence'].includes(integrations?.knowledge.mode ?? '') && integrations?.knowledge.configured && integrations.knowledge.available
 )
 
   useEffect(() => { window.localStorage.setItem('support-workflow-locale', locale) }, [locale])
 
   useEffect(() => {
+    const syncSectionFromLocation = () => setActiveSection(appSectionFromHash(window.location.hash))
+    window.addEventListener('hashchange', syncSectionFromLocation)
+    window.addEventListener('popstate', syncSectionFromLocation)
+    return () => {
+      window.removeEventListener('hashchange', syncSectionFromLocation)
+      window.removeEventListener('popstate', syncSectionFromLocation)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (activeSection !== 'inbox' || !focusInboxWorkbench) return
+    document.getElementById('workbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    setFocusInboxWorkbench(false)
+  }, [activeSection, focusInboxWorkbench])
+
+  useEffect(() => {
+    let active = true
+    void bootstrapRunnerAuth().then((snapshot) => {
+      if (active) setRunnerAuth({ status: 'ready', snapshot })
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    const handleAuthenticationRequired = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail
+      clearRunnerWorkspace(detail?.message)
+    }
+    window.addEventListener(RUNNER_AUTH_REQUIRED_EVENT, handleAuthenticationRequired)
+    return () => window.removeEventListener(RUNNER_AUTH_REQUIRED_EVENT, handleAuthenticationRequired)
+  }, [locale])
+
+  useEffect(() => {
+    if (!appReady) return
     Promise.all([api<SupportCase[]>('/cases'), api<Health>('/health'), api<Integrations>('/integrations/status'), api<WorkspaceMetrics>('/metrics'), api<ProductSignal[]>('/product-signals')])
       .then(([items, state, integrationState, metricState, signals]) => {
         setCases(items); setHealth(state); setIntegrations(integrationState); setMetrics(metricState)
         setProductSignals(signals)
         setLastQueueSync(integrationState.jira_monitor.last_poll_at ? new Date(integrationState.jira_monitor.last_poll_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null)
       })
-      .catch((reason: Error) => setError(reason.message))
-  }, [])
+      .catch((reason: Error) => setError(tr(reason.message)))
+  }, [appReady])
 
   useEffect(() => {
+    if (!appReady) return
     setRun(null)
-    if (selectedId) api<Run>(`/workflows/latest/${selectedId}`).then(setRun).catch(() => undefined)
-  }, [selectedId])
+    if (!selectedId) return
+    let cancelled = false
+    api<Run>(`/workflows/latest/${selectedId}`)
+      .then((nextRun) => {
+        if (!cancelled && nextRun.case_id === selectedId) setRun(nextRun)
+      })
+      .catch(() => undefined)
+    return () => { cancelled = true }
+  }, [selectedId, appReady])
 
   useEffect(() => {
+    if (!appReady) return
     if (!run) { setRunAuditEvents([]); setRunAuditError(false); setRunAuditLoading(false); return }
     let cancelled = false
     setRunAuditLoading(true)
@@ -133,20 +291,24 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
       .then((events) => { if (!cancelled) { setRunAuditEvents(events); setRunAuditError(false); setRunAuditLoading(false) } })
       .catch(() => { if (!cancelled) { setRunAuditEvents([]); setRunAuditError(true); setRunAuditLoading(false) } })
     return () => { cancelled = true }
-  }, [run?.id, runAuditRefresh])
+  }, [run?.id, runAuditRefresh, appReady])
 
   useEffect(() => {
+    if (!appReady) return
     if (!run?.workflow_id) { setExecutionRecord(null); return }
     let cancelled = false
     api<ExecutionStep[]>(`/workflows/${encodeURIComponent(run.id)}/execution-steps`)
       .then((steps) => { if (!cancelled) setExecutionRecord({ runId: run.id, steps }) })
       .catch(() => { if (!cancelled) setExecutionRecord({ runId: run.id, steps: [] }) })
     return () => { cancelled = true }
-  }, [run?.id, run?.workflow_id])
+  }, [run?.id, run?.workflow_id, appReady])
 
   const filteredCases = useMemo(() => cases.filter((item) =>
     `${item.id} ${item.title} ${item.requester} ${item.tags.join(' ')}`.toLowerCase().includes(query.toLowerCase()),
   ), [cases, query])
+  const syntheticPublicationCompleted = Boolean(run && runAuditEvents.some((event) =>
+    event.run_id === run.id && event.event_type === 'publish.simulated' && event.outcome === 'simulated',
+  ))
 
   async function refreshMetrics() {
     try { setMetrics(await api<WorkspaceMetrics>('/metrics')) } catch { /* metrics are supplementary */ }
@@ -178,7 +340,7 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
   }
 
   async function startWorkflow() {
-    if (!selected) return
+    if (!selected || !canOperate) return
     setRunning(true); setError('')
     try {
       const result = await api<Run>('/workflows', {
@@ -188,12 +350,12 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
       setRunAuditRefresh((value) => value + 1)
       void refreshMetrics()
       void refreshProductSignals()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Workflow could not start') }
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Workflow could not start')) }
     finally { setRunning(false) }
   }
 
-  async function startPublishedWorkflow(workflowId: string, version: number, contentHash: string) {
-    if (!selected) return
+  async function startPublishedWorkflow(workflowId: string, version: number, contentHash: string, mode: 'live' | 'synthetic_test' = 'live') {
+    if (!selected || !canOperate) return
     publishedRunIdempotencyKey.current ??= crypto.randomUUID()
     setRunning(true); setError('')
     try {
@@ -203,22 +365,23 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
           case_id: selected.id,
           workflow_version: version,
           workflow_content_hash: contentHash,
+          execution_mode: mode,
           idempotency_key: publishedRunIdempotencyKey.current,
           candidate_count: candidateCount,
-          include_model_council: councilEnabled,
+          include_model_council: mode === 'live' && councilEnabled,
         }),
       })
       publishedRunIdempotencyKey.current = null
-      setRun(result); setDraft(result.draft); setActiveSection('inbox')
+      setRun(result); setDraft(result.draft); navigateToSection('inbox')
       setRunAuditRefresh((value) => value + 1)
       void refreshMetrics()
       void refreshProductSignals()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Published workflow could not start') }
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Published workflow could not start')) }
     finally { setRunning(false) }
   }
 
   async function submitDecision(decision: 'approve' | 'edit' | 'reject') {
-    if (!run) return
+    if (!run || !canApprove) return
     setDecisionBusy(true); setError('')
     try {
       const updated = await api<Run>(`/workflows/${run.id}/decision`, {
@@ -228,94 +391,190 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
       setRunAuditRefresh((value) => value + 1)
       if (decision === 'edit') setDraft(updated.draft)
       void refreshMetrics()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Decision could not be saved') }
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Decision could not be saved')) }
     finally { setDecisionBusy(false) }
   }
 
   async function submitIntake(event: React.FormEvent) {
+    if (!canOperate) return
     event.preventDefault(); setError('')
     try {
       const created = await api<SupportCase>('/cases', { method: 'POST', body: JSON.stringify(intake) })
       setCases((current) => [...current, created]); setSelectedId(created.id); setShowIntake(false)
       void refreshMetrics()
       setIntake({ title: '', requester: '', body: '', impact: 'Unknown impact' })
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Case could not be added') }
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Case could not be added')) }
   }
 
   async function syncJiraQueue() {
+    if (!canOperate) return
     setSyncing(true); setError('')
     try {
       const remote = await api<SupportCase[]>('/itsm/sync', { method: 'POST' })
       setCases((current) => [...current.filter((item) => item.source !== 'jira-service-management'), ...remote])
       setLastQueueSync(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
       void refreshMetrics()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Jira queue could not be read') }
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Jira queue could not be read')) }
+    finally { setSyncing(false) }
+  }
+
+  async function syncServiceNowQueue() {
+    if (!canOperate) return
+    setSyncing(true); setError('')
+    try {
+      const remote = await api<SupportCase[]>('/servicenow/sync', { method: 'POST' })
+      setCases((current) => [...current.filter((item) => item.source !== 'servicenow'), ...remote])
+      setLastQueueSync(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+      void refreshMetrics()
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('ServiceNow incidents could not be read')) }
     finally { setSyncing(false) }
   }
 
   async function refreshSetupStatus() {
     try {
       const [state, modelState] = await Promise.all([api<Integrations>('/integrations/status'), api<Health>('/health')])
-      const casesNow = state.jira_configured ? await api<SupportCase[]>('/itsm/sync', { method: 'POST' }) : await api<SupportCase[]>('/cases')
+      const [jiraCases, serviceNowCases] = await Promise.all([
+        state.jira_configured ? api<SupportCase[]>('/itsm/sync', { method: 'POST' }) : Promise.resolve([]),
+        state.servicenow_configured ? api<SupportCase[]>('/servicenow/sync', { method: 'POST' }) : Promise.resolve([]),
+      ])
+      const casesNow = state.jira_configured || state.servicenow_configured
+        ? [...jiraCases, ...serviceNowCases]
+        : await api<SupportCase[]>('/cases')
       setIntegrations(state)
       setHealth(modelState)
       setSetupRevision((revision) => revision + 1)
-      setCases((current) => state.jira_configured
-        ? [...current.filter((item) => item.source !== 'jira-service-management'), ...casesNow]
+      setCases((current) => state.jira_configured || state.servicenow_configured
+        ? [...current.filter((item) => !['jira-service-management', 'servicenow'].includes(item.source)), ...casesNow]
         : casesNow)
-      if (state.jira_configured && selected?.source !== 'jira-service-management' && casesNow.length > 0) {
+      if ((state.jira_configured || state.servicenow_configured) && !['jira-service-management', 'servicenow'].includes(selected?.source || '') && casesNow.length > 0) {
         setSelectedId(casesNow[0].id)
       }
-      setLastQueueSync(state.jira_configured
+      setLastQueueSync(state.jira_configured || state.servicenow_configured
         ? new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         : state.jira_monitor.last_poll_at ? new Date(state.jira_monitor.last_poll_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null)
       void refreshMetrics()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Workspace status could not be refreshed') }
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Workspace status could not be refreshed')) }
   }
 
   useEffect(() => {
-    if (!integrations?.jira_configured) return
+    if (!appReady) return
+    if (!integrations?.jira_configured && !integrations?.servicenow_configured) return
     async function refreshMonitorState() {
       try {
         const [items, state, metricState, signals] = await Promise.all([api<SupportCase[]>('/cases'), api<Integrations>('/integrations/status'), api<WorkspaceMetrics>('/metrics'), api<ProductSignal[]>('/product-signals')])
-        setCases((current) => [...current.filter((item) => item.source !== 'jira-service-management'), ...items.filter((item) => item.source === 'jira-service-management')])
+        setCases(items)
         setIntegrations(state)
         setMetrics(metricState)
         setProductSignals(signals)
         setLastQueueSync(state.jira_monitor.last_poll_at ? new Date(state.jira_monitor.last_poll_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null)
-      } catch (reason) { setError(reason instanceof Error ? reason.message : 'Jira monitor status could not be read') }
+      } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Jira monitor status could not be read')) }
     }
     const interval = window.setInterval(() => { void refreshMonitorState() }, 15_000)
     return () => window.clearInterval(interval)
-  }, [integrations?.jira_configured])
+  }, [integrations?.jira_configured, integrations?.servicenow_configured, appReady])
 
   async function publishTicketReply() {
-    if (!run) return
+    if (!run || !canApprove) return
     setDecisionBusy(true); setError('')
     try {
       const result = await api<{ published: boolean; comment_id: string | null }>(`/workflows/${run.id}/publish-ticket-reply`, { method: 'POST' })
       setRun({ ...run, ticket_comment_published: true, ticket_comment_id: result.comment_id, ticket_comment_outcome: 'published' })
       setRunAuditRefresh((value) => value + 1)
       void refreshMetrics()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Reply could not be published') }
+    } catch (reason) {
+      setError(reason instanceof Error ? tr(reason.message) : tr('Reply could not be published'))
+      try {
+        const refreshed = await api<Run>(`/workflows/latest/${encodeURIComponent(run.case_id)}`)
+        if (refreshed.id === run.id) {
+          setRun(refreshed)
+          if (refreshed.ticket_comment_outcome === 'failed') setError('')
+        }
+      } catch { /* Keep the original publication error visible. */ }
+    }
     finally { setRunAuditRefresh((value) => value + 1); setDecisionBusy(false) }
+  }
+
+  async function simulateDemoPublication() {
+    if (!run || !canApprove || run.execution_mode !== 'synthetic_test' || syntheticPublicationCompleted) return
+    setDecisionBusy(true); setError('')
+    try {
+      await api<{ simulated: boolean; external_write: false; event_id: string }>(
+        `/workflows/${run.id}/simulate-publication`, { method: 'POST' },
+      )
+      setRunAuditRefresh((value) => value + 1)
+    } catch (reason) {
+      setError(reason instanceof Error ? tr(reason.message) : tr('Demo publication could not be recorded'))
+    } finally {
+      setRunAuditRefresh((value) => value + 1)
+      setDecisionBusy(false)
+    }
+  }
+
+  async function reconcileTicketReply() {
+    if (!run || !canApprove || !reconcileConfirmed || !reconcileCommentId.trim()) return
+    setDecisionBusy(true); setError('')
+    try {
+      const result = await api<{ published: boolean; comment_id: string; reconciled: boolean }>(
+        `/workflows/${run.id}/reconcile-ticket-reply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ comment_id: reconcileCommentId.trim(), confirmed_published: true }),
+        },
+      )
+      setRun({ ...run, ticket_comment_published: true, ticket_comment_id: result.comment_id, ticket_comment_outcome: 'published' })
+      setReconcileCommentId('')
+      setReconcileConfirmed(false)
+      setRunAuditRefresh((value) => value + 1)
+      void refreshMetrics()
+    } catch (reason) { setError(reason instanceof Error ? tr(reason.message) : tr('Publication reconciliation could not be saved')) }
+    finally { setRunAuditRefresh((value) => value + 1); setDecisionBusy(false) }
+  }
+
+  if (runnerAuth.status === 'loading') {
+    return <main className="runner-auth-shell" lang={locale}><div className="runner-auth-card"><span className="runner-auth-mark">S</span><p>{locale === 'fr' ? 'Vérification de la connexion sécurisée…' : 'Checking secure workspace connection…'}</p></div></main>
+  }
+  if (runnerAuth.snapshot.error || (runnerAuth.snapshot.enabled && !runnerAuth.snapshot.authenticated)) {
+    const authError = authActionError || runnerAuth.snapshot.error
+    return <main className="runner-auth-shell" lang={locale}>
+      <section className="runner-auth-card">
+        <span className="runner-auth-mark">S</span>
+        <div className="runner-auth-eyebrow">SUPPORT WORKFLOW STUDIO</div>
+        <h1>{locale === 'fr' ? 'Connectez votre espace de support' : 'Connect your support workspace'}</h1>
+        <p>{locale === 'fr' ? 'Utilisez l’identité de votre organisation. Vos demandes restent sur le runner configuré.' : 'Sign in with your organization identity. Requests stay with the configured support runner.'}</p>
+        <div className="runner-auth-boundary">
+          <ShieldCheck size={17} />
+          <span>{locale === 'fr' ? 'L’accès au runner est limité à votre espace et à votre rôle.' : 'Runner access is scoped to your workspace and assigned role.'}</span>
+        </div>
+        {authError && <p className="runner-auth-error" role="alert">{tr(authError)}</p>}
+        {runnerAuth.snapshot.error
+          ? <><button className="runner-auth-submit" onClick={() => window.location.reload()}>{locale === 'fr' ? 'Réessayer' : 'Retry connection'}</button>{runnerAuth.snapshot.canSwitchAccount && <button className="runner-auth-submit secondary" onClick={() => clearRunnerWorkspace(runnerAuth.snapshot.error)}>{locale === 'fr' ? 'Changer de compte' : 'Switch account'}</button>}</>
+          : <button className="runner-auth-submit" onClick={() => {
+            setAuthActionError('')
+            void signInToRunner().catch((error: unknown) => setAuthActionError(error instanceof Error ? error.message : 'Sign-in could not be started.'))
+          }}>{locale === 'fr' ? 'Continuer avec mon organisation' : 'Continue with your organization'}</button>}
+        <div className="runner-auth-footer">
+          <button onClick={() => { const next = locale === 'fr' ? 'en' : 'fr'; setLocale(next) }}>{locale === 'fr' ? 'English' : 'Français'}</button>
+          <span>{locale === 'fr' ? 'Connexion OIDC sécurisée · PKCE' : 'Secure OIDC sign-in · PKCE'}</span>
+        </div>
+      </section>
+    </main>
   }
 
   return (
     <div className="app-shell" lang={locale}>
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark"><Waypoints size={19} /></div><div><strong>Support Workflow</strong><span>Studio</span></div></div>
-        <div className="workspace-switch"><span className="workspace-avatar">{integrations?.jira_configured ? 'J' : 'L'}</span><span><b>{tr(integrations?.jira_configured ? 'Support workspace' : 'Local lab')}</b><small>{integrations?.jira_configured ? 'Jira Service Management' : tr('Synthetic workspace')}</small></span><ChevronDown size={15} /></div>
+        <div className="workspace-switch" title={runnerAuth.snapshot.workspaceName || (integrations?.jira_configured ? 'Support workspace' : 'Local lab')}><span className="workspace-avatar">{(runnerAuth.snapshot.workspaceName || (integrations?.jira_configured ? 'Jira' : 'Local')).slice(0, 1).toUpperCase()}</span><span><b>{runnerAuth.snapshot.workspaceName || tr(integrations?.jira_configured ? 'Support workspace' : 'Local lab')}</b><small>{integrations?.jira_configured ? 'Jira Service Management' : runnerAuth.snapshot.enabled ? (locale === 'fr' ? 'Runner connecté' : 'Connected runner') : tr('Synthetic workspace')}</small></span></div>
         <div className="nav-section-label">{tr('WORKSPACE')}</div>
         <nav className="side-nav">
-          <a className={`nav-item ${activeSection === 'workflow' ? 'active' : ''}`} href="#workflow-studio" onClick={() => setActiveSection('workflow')} aria-current={activeSection === 'workflow' ? 'page' : undefined}><Layers3 size={17} /> {tr('Workflows')}</a>
-          <a className={`nav-item ${activeSection === 'inbox' ? 'active' : ''}`} href="#workbench" onClick={() => setActiveSection('inbox')} aria-current={activeSection === 'inbox' ? 'page' : undefined}><Inbox size={17} /> {tr('Inbox')} <span className="nav-count">{metrics?.open_cases ?? '—'}</span></a>
-          <a className={`nav-item ${activeSection === 'signals' ? 'active' : ''}`} href="#product-signals" onClick={() => setActiveSection('signals')} aria-current={activeSection === 'signals' ? 'page' : undefined}><Activity size={17} /> {tr('Product signals')}</a>
-          <button className="nav-item setup-nav-item" type="button" title={tr('Workspace setup')} aria-label={tr('Open workspace setup')} onClick={() => setShowSetup(true)}><Settings2 size={17} /> {tr('Setup')}</button>
+          <a className={`nav-item ${activeSection === 'workflow' ? 'active' : ''}`} href="#workflow-studio" title={tr('Workflows')} onClick={() => navigateToSection('workflow')} aria-current={activeSection === 'workflow' ? 'page' : undefined}><Layers3 size={17} /> {tr('Workflows')}</a>
+          <a className={`nav-item ${activeSection === 'inbox' ? 'active' : ''}`} href="#workbench" title={tr('Inbox')} onClick={() => navigateToSection('inbox')} aria-current={activeSection === 'inbox' ? 'page' : undefined}><Inbox size={17} /> {tr('Inbox')} <span className="nav-count">{metrics?.open_cases ?? '—'}</span></a>
+          <a className={`nav-item ${activeSection === 'signals' ? 'active' : ''}`} href="#product-signals" title={tr('Product signals')} onClick={() => navigateToSection('signals')} aria-current={activeSection === 'signals' ? 'page' : undefined}><Activity size={17} /> {tr('Product signals')}</a>
+          <button className="nav-item setup-nav-item" type="button" title={!canManageConnections ? (locale === 'fr' ? 'Seuls les Owners et Admins peuvent gérer les connexions.' : 'Only Owners and Admins can manage connections.') : tr('Workspace setup')} aria-label={tr('Open workspace setup')} onClick={() => { setReturnToSetupAfterWorkflow(false); setSetupInitialStep(0); setShowSetup(true) }} disabled={!canManageConnections}><Settings2 size={17} /> {tr('Setup')}</button>
         </nav>
         <div className="sidebar-bottom">
           <div className="safety-note"><div><ShieldCheck size={16} /> {tr('Human review required')}</div><p>{tr('Every response stays a draft until a person reviews it.')}</p></div>
-          <div className="user-profile"><div className="profile-avatar"><UserRound size={16} /></div><div><b>{locale === 'fr' ? 'Réviseur support' : 'Support reviewer'}</b><small>{locale === 'fr' ? 'Opérateur local' : 'Local operator'}</small></div><MoreHorizontal size={18} /></div>
+          <div className="user-profile"><div className="profile-avatar"><UserRound size={16} /></div><div><b>{runnerAuth.snapshot.email || (locale === 'fr' ? 'Utilisateur local' : 'Local user')}</b><small>{roleLabel}</small></div><MoreHorizontal size={18} /></div>
         </div>
       </aside>
 
@@ -325,31 +584,31 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
           <div className="topbar-right">{integrations?.private_local_mode && <span className="provider-pill live"><span className="status-dot" />{tr('PRIVATE LOCAL MODE')}</span>}<span className={`provider-pill ${health?.provider_mode === 'live' ? 'live' : ''}`}><span className="status-dot" />{health?.provider_mode === 'live' ? `${health.provider} · ${health.model}` : tr('Demo mode')}</span>{integrations?.jira_configured && <><span className={`provider-pill ${integrations.jira_monitor.enabled ? 'live' : ''}`}><span className="status-dot" />{integrations.jira_monitor.enabled ? `${tr('Jira monitor')} · ${integrations.jira_monitor.auto_triage_enabled ? tr('auto-triage on') : tr('review to triage')}` : tr('Jira monitor starting')}</span><span className={`provider-pill ${integrations.knowledge.configured && integrations.knowledge.available ? 'live' : ''}`}><span className="status-dot" />{integrations.knowledge.configured && integrations.knowledge.available ? integrations.knowledge.mode === 'confluence' ? tr('Confluence knowledge ready') : `${integrations.knowledge.source_count} ${tr('local KB sources')}` : tr('Knowledge setup required')}</span></>}<button className="language-switch" type="button" onClick={() => setLocale((current) => current === 'en' ? 'fr' : 'en')} aria-label={locale === 'en' ? 'Switch language to French' : 'Changer la langue en anglais'} title={locale === 'en' ? 'Change language' : 'Changer de langue'}><Languages size={15} /><span>{locale.toUpperCase()}</span></button><button className="icon-button" title={tr('Help')} aria-label={tr('Help')}><CircleHelp size={18} /></button><div className="top-avatar">SR</div></div>
         </header>}
 
-        {activeSection === 'workflow' && <div id="workflow-studio" className="workflow-studio-page"><WorkflowBuilder locale={locale} onLocaleChange={setLocale} onOpenConnections={() => setShowSetup(true)} onRunPublishedWorkflow={startPublishedWorkflow} onOpenRuns={() => setActiveSection('inbox')} canRunPublishedWorkflow={Boolean(selected && integrations?.jira_configured && integrations.knowledge.available && health && (health.provider_mode === 'demo' || health.credentials_configured))} runningPublishedWorkflow={running} executionError={error} connectionsRevision={setupRevision} /></div>}
+        {activeSection === 'workflow' && <div id="workflow-studio" className="workflow-studio-page"><WorkflowBuilder locale={locale} onLocaleChange={setLocale} onOpenConnections={() => canManageConnections && setShowSetup(true)} onReturnToSetup={returnToSetupAfterWorkflow ? () => { setReturnToSetupAfterWorkflow(false); setSetupInitialStep(5); setShowSetup(true) } : undefined} onRunPublishedWorkflow={startPublishedWorkflow} onOpenRuns={() => navigateToSection('inbox')} canEditWorkflow={canEditWorkflow} canManageConnections={canManageConnections} selectedTicketSource={selected?.source} externalConsentMissing={Boolean(health?.external_ticket_inference_required && integrations?.external_ticket_inference_allowed !== true)} canRunPublishedWorkflow={Boolean(canOperate && selected && (integrations?.jira_configured || integrations?.servicenow_configured) && integrations.knowledge.available && health && (health.provider_mode === 'demo' || health.credentials_configured) && (!health.external_ticket_inference_required || integrations?.external_ticket_inference_allowed === true))} canRunSyntheticWorkflow={Boolean(canOperate && selected?.source === 'demo' && health?.provider_mode === 'demo')} runningPublishedWorkflow={running} executionError={error} connectionsRevision={setupRevision} /></div>}
 
         <div className="content-wrap" style={activeSection === 'workflow' ? { display: 'none' } : undefined}>
           <section className="page-heading">
-            <div><p className="eyebrow">{tr('SUPPORT AUTOMATION WORKFLOW')}</p><h1>{tr('Inbox')}</h1><p className="page-subtitle">{tr('Turn incoming requests into careful, evidence-backed support.')}</p></div>
-            <div className="heading-actions">{integrations?.jira_configured && <button className="sync-button" onClick={syncJiraQueue} disabled={syncing}>{syncing ? <span className="spinner dark" /> : <CloudDownload size={15} />}{syncing ? tr('Syncing') : tr('Sync Jira queue')}</button>}<button className="primary-button" onClick={() => setShowIntake(true)}><Plus size={16} /> {tr('Add lab request')}</button></div>
+            <div>{activeSection === 'inbox' && <p className="eyebrow">{tr('SUPPORT AUTOMATION WORKFLOW')}</p>}<h1>{activeSection === 'signals' ? tr('Product signals') : tr('Inbox')}</h1><p className="page-subtitle">{activeSection === 'signals' ? tr('Repeated inferred categories · human review required') : tr('Turn incoming requests into careful, evidence-backed support.')}</p></div>
+            <div className="heading-actions" style={activeSection === 'signals' ? { display: 'none' } : undefined}>{integrations?.jira_configured && <button className="sync-button" onClick={syncJiraQueue} disabled={!canOperate || syncing}>{syncing ? <span className="spinner dark" /> : <CloudDownload size={15} />}{syncing ? tr('Syncing') : tr('Sync Jira queue')}</button>}{integrations?.servicenow_configured && <button className="sync-button" onClick={syncServiceNowQueue} disabled={!canOperate || syncing}>{syncing ? <span className="spinner dark" /> : <CloudDownload size={15} />}{syncing ? tr('Syncing') : tr('Sync ServiceNow')}</button>}<button className="primary-button" onClick={() => setShowIntake(true)} disabled={!canOperate}><Plus size={16} /> {tr('Add lab request')}</button></div>
           </section>
 
-          {integrations?.private_local_mode && <div className="safety-note private-mode-note"><b>{tr('Private local mode is active.')}</b><span>{tr('Inference requires Ollama on loopback. Jira synchronization, public replies, external providers, and model councils are disabled. Add only reviewed, minimized case summaries through local intake.')}</span></div>}
+          {activeSection === 'inbox' && integrations?.private_local_mode && <div className="safety-note private-mode-note"><b>{tr('Private local mode is active.')}</b><span>{tr('Inference requires Ollama on loopback. Jira synchronization, public replies, external providers, and model councils are disabled. Add only reviewed, minimized case summaries through local intake.')}</span></div>}
 
-          <section className="metrics-row" aria-label={tr('Workspace overview')}>
+          {activeSection === 'inbox' && <section className="metrics-row" aria-label={tr('Workspace overview')}>
             <div className="metric-card"><span className="metric-icon moss"><Inbox size={17} /></span><div><small>{tr('Open requests')}</small><b>{metrics?.open_cases ?? '—'}</b></div><span className="metric-caption">{metrics ? `${metrics.total_cases} ${tr('tickets saved locally')}` : tr('Loading workspace metrics')}</span></div>
-            <div className="metric-card"><span className="metric-icon blue"><Sparkles size={17} /></span><div><small>{tr('Triage workflows')}</small><b>{metrics?.workflow_runs ?? '—'}</b></div><span className="metric-caption">{metrics ? `${metrics.live_model_runs} ${tr('used a live model')}` : tr('Loading workflow metrics')}</span></div>
+            <div className="metric-card"><span className="metric-icon blue"><Sparkles size={17} /></span><div><small>{tr('Triage workflows')}</small><b>{metrics?.workflow_runs ?? '—'}</b></div><span className="metric-caption">{metrics ? `${metrics.live_model_calls} ${tr('model calls')} · ${metrics.live_model_runs} ${tr('live runs')}` : tr('Loading workflow metrics')}</span></div>
             <div className="metric-card"><span className="metric-icon rose"><Clock3 size={17} /></span><div><small>{tr('Median triage time')}</small><b>{metrics?.median_triage_seconds == null ? '—' : `${metrics.median_triage_seconds}s`}</b></div><span className="metric-caption">{tr('Draft generation; not customer response time')}</span></div>
             <div className="metric-card"><span className="metric-icon cream"><CheckCheck size={17} /></span><div><small>{tr('Drafts passing gate')}</small><b>{metrics ? `${metrics.drafts_passing_gate}/${metrics.workflow_runs}` : '—'}</b></div><span className="metric-caption">≥9/10 · {metrics?.public_replies_published ?? 0} {tr('public replies sent')}</span></div>
             <div className="metric-card"><span className="metric-icon blue"><MessageSquareText size={17} /></span><div><small>{tr('Reviewer decisions')}</small><b>{metrics ? `${metrics.reviewer_approved_runs} / ${metrics.reviewer_edited_runs} / ${metrics.reviewer_rejected_runs}` : '—'}</b></div><span className="metric-caption">{tr('Approved / edited / rejected · session runs')}</span></div>
-          </section>
+          </section>}
 
-          <section className="signals-panel panel" id="product-signals" aria-labelledby="product-signals-title">
+          {activeSection === 'signals' && <section className="signals-panel panel" id="product-signals" aria-labelledby="product-signals-title">
             <div className="panel-heading"><div><h2 id="product-signals-title">{tr('Emerging product signals')}</h2><span className="muted-count">{productSignals.length}</span></div><span className="signals-note">{tr('Repeated inferred categories · human review required')}</span></div>
             {signalCopyError && <p className="signal-copy-error" role="alert">{tr(signalCopyError)}</p>}
-            {productSignals.length === 0 ? <p className="signals-empty">{tr('No repeated triage categories yet. Signals appear after at least two requests have a completed workflow in the same inferred category.')}</p> : <div className="signal-list">{productSignals.map((signal) => <article className="signal-card" key={signal.category}><div className="signal-card-head"><b>{signal.category}</b><span>{signal.cases.length} {tr('requests')}</span></div><p>{tr('This is a shared model classification, not a verified common cause.')}</p><div className="signal-cases">{signal.cases.map((item) => <button key={item.id} className="signal-case" onClick={() => { setActiveSection('inbox'); setSelectedId(item.id); document.getElementById('workbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }}><span>{item.id}</span><b>{item.title}</b><small>{Math.round(item.confidence * 100)}% {locale === 'fr' ? 'confiance déduite' : 'inferred confidence'}</small></button>)}</div><button className="signal-copy-button" onClick={() => void copyEscalationBrief(signal)}><Copy size={13} />{copiedSignal === signal.category ? tr('Copied brief') : tr('Copy escalation brief')}<span className="sr-only" role="status" aria-live="polite">{copiedSignal === signal.category ? tr('Escalation brief copied to clipboard.') : ''}</span></button><small className="signal-copy-note">{tr('Includes ticket keys and titles; review before sharing.')}</small></article>)}</div>}
-          </section>
+            {productSignals.length === 0 ? <p className="signals-empty">{tr('No repeated triage categories yet. Signals appear after at least two requests have a completed workflow in the same inferred category.')}</p> : <div className="signal-list">{productSignals.map((signal) => <article className="signal-card" key={signal.category}><div className="signal-card-head"><b>{signal.category}</b><span>{signal.cases.length} {tr('requests')}</span></div><p>{tr('This is a shared model classification, not a verified common cause.')}</p><div className="signal-cases">{signal.cases.map((item) => <button key={item.id} className="signal-case" onClick={() => { setSelectedId(item.id); setFocusInboxWorkbench(true); navigateToSection('inbox') }}><span>{item.id}</span><b>{item.title}</b><small>{Math.round(item.confidence * 100)}% {locale === 'fr' ? 'confiance déduite' : 'inferred confidence'}</small></button>)}</div><button className="signal-copy-button" onClick={() => void copyEscalationBrief(signal)}><Copy size={13} />{copiedSignal === signal.category ? tr('Copied brief') : tr('Copy escalation brief')}<span className="sr-only" role="status" aria-live="polite">{copiedSignal === signal.category ? tr('Escalation brief copied to clipboard.') : ''}</span></button><small className="signal-copy-note">{tr('Includes ticket keys and titles; review before sharing.')}</small></article>)}</div>}
+          </section>}
 
-          <div className="workbench" id="workbench">
+          {activeSection === 'inbox' && <div className="workbench" id="workbench">
             <section className="queue-panel panel">
               <div className="panel-heading"><div><h2>{tr('Requests')}</h2><span className="muted-count">{filteredCases.length}</span></div><button className="icon-button subtle" aria-label={tr('Queue options')}><MoreHorizontal size={18} /></button></div>
               <label className="search-box"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={tr('Search requests')} /></label>
@@ -364,7 +623,7 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
                 ))}
                 {filteredCases.length === 0 && <div className="empty-queue">{tr('No requests match this search.')}</div>}
               </div>
-              {integrations?.jira_monitor.last_error && <div className="error-banner"><X size={15} />{integrations.jira_monitor.last_error}</div>}
+              {integrations?.jira_monitor.last_error && <div className="error-banner"><X size={15} />{tr(integrations.jira_monitor.last_error)}</div>}
               {integrations?.jira_monitor.page_cap_reached && <div className="error-banner"><X size={15} />{tr('This scan reached 200 queue items. Split high-volume work into narrower Jira queues.')}</div>}
               {integrations && integrations.jira_monitor.retry_pending_count > 0 && <div className="queue-footer"><span>{integrations.jira_monitor.retry_pending_count} {tr('ticket(s) pending review-only auto-triage')}</span></div>}
               {integrations && integrations.jira_monitor.auto_triage_deferred > 0 && <div className="error-banner"><X size={15} />{integrations.jira_monitor.auto_triage_deferred} {tr('ticket(s) deferred by the per-poll cap.')}</div>}
@@ -380,9 +639,9 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
                 <div className="ticket-body"><div className="section-label"><MessageSquareText size={15} /> {tr('REQUEST DETAILS')}</div><p>{selected.body}</p><div className="impact-strip"><span>{tr('Reported impact')}</span><b>{selected.impact}</b></div><div className="tag-row">{selected.tags.map((tag) => <span className="tag" key={tag}>{tag}</span>)}</div></div>
 
                 <div className="workflow-card">
-                  <div className="workflow-card-head"><div><div className="section-label"><Sparkles size={15} /> {tr('WORKFLOW STUDIO')}</div><h3>{tr('Support response workflow')}</h3><p>{tr('Specialist agents prepare a draft; a person makes the call.')}</p></div><div className="workflow-controls"><label className="candidate-select"><span>{tr('Best of')}</span><select value={candidateCount} onChange={(event) => setCandidateCount(Number(event.target.value))}><option value={1}>{tr('1 candidate')}</option><option value={2}>{tr('2 candidates')}</option><option value={3}>{tr('3 candidates')}</option></select></label><label className="council-toggle"><input type="checkbox" checked={councilEnabled} onChange={(event) => setCouncilEnabled(event.target.checked)} /><span>{tr('Model council')}</span></label><button className="run-button" onClick={startWorkflow} disabled={running || !jiraKnowledgeReady}>{running ? <span className="spinner" /> : <Play size={14} fill="currentColor" />}{running ? tr('Running') : tr('Run workflow')}</button></div></div>
+                  <div className="workflow-card-head"><div><div className="section-label"><Sparkles size={15} /> {tr('WORKFLOW STUDIO')}</div><h3>{tr('Support response workflow')}</h3><p>{tr('Specialist agents prepare a draft; a person makes the call.')}</p></div><div className="workflow-controls"><label className="candidate-select"><span>{tr('Best of')}</span><select value={candidateCount} onChange={(event) => setCandidateCount(Number(event.target.value))} disabled={!canOperate}><option value={1}>{tr('1 candidate')}</option><option value={2}>{tr('2 candidates')}</option><option value={3}>{tr('3 candidates')}</option></select></label><label className="council-toggle"><input type="checkbox" checked={councilEnabled} onChange={(event) => setCouncilEnabled(event.target.checked)} disabled={!canOperate} /><span>{tr('Model council')}</span></label><button className="run-button" onClick={startWorkflow} disabled={!canOperate || running || !externalTicketKnowledgeReady}>{running ? <span className="spinner" /> : <Play size={14} fill="currentColor" />}{running ? tr('Running') : tr('Run workflow')}</button></div></div>
 
-                  {selected.source === 'jira-service-management' && !jiraKnowledgeReady && <div className="error-banner"><X size={15} />{tr('Jira triage is paused until local knowledge is explicitly allowlisted (KNOWLEDGE_DIR with .support-workflow-approved-sources.json).')} {integrations?.knowledge.message || ''}</div>}
+                  {['jira-service-management', 'servicenow'].includes(selected.source) && !externalTicketKnowledgeReady && <div className="error-banner"><X size={15} />{tr('External ticket triage is paused until an approved knowledge source is available.')} {integrations?.knowledge.message || ''}</div>}
 
                   {error && <div className="error-banner"><X size={15} />{tr(error)}</div>}
 
@@ -390,7 +649,8 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
                   {running && <div className="running-state"><span className="spinner dark" /><div><b>{tr('Preparing a reviewable response')}</b><p>{tr('Independent roles are working through bounded steps.')}</p></div></div>}
 
                   {run && <>
-                    <div className="run-summary"><div className="run-state"><span className={`run-state-dot ${run.status === 'awaiting_human' ? 'waiting' : 'done'}`} />{run.status === 'awaiting_human' ? tr('Awaiting your review') : run.human_decision}</div><div className="run-meta"><span><Clock3 size={13} /> {(run.elapsed_ms / 1000).toFixed(1)}s</span><span><Layers3 size={13} /> {run.candidate_count} {tr(run.candidate_count === 1 ? 'candidate' : 'candidates')} · {run.revision_count} {tr(run.revision_count === 1 ? 'revision' : 'revisions')}</span><span className={`mode-chip ${run.provider_mode}`}>{run.provider_mode === 'demo' ? tr('SIMULATED') : run.model_name}</span></div></div>
+                    {run.execution_mode === 'synthetic_test' && <div className="setup-notice subtle-notice"><ShieldCheck size={15} /> {tr('Synthetic workflow test: synthetic ticket data and bundled knowledge only; no ITSM, knowledge service, model API, or external write was contacted.')}</div>}
+                    <div className="run-summary"><div className="run-state"><span className={`run-state-dot ${run.status === 'awaiting_human' ? 'waiting' : 'done'}`} />{run.status === 'awaiting_human' ? tr('Awaiting your review') : run.human_decision}</div><div className="run-meta"><span><Clock3 size={13} /> {(run.elapsed_ms / 1000).toFixed(1)}s</span><span><Layers3 size={13} /> {run.candidate_count} {tr(run.candidate_count === 1 ? 'candidate' : 'candidates')} · {run.revision_count} {tr(run.revision_count === 1 ? 'revision' : 'revisions')}</span><span>{run.model_calls} {tr(run.model_calls === 1 ? 'model call' : 'model calls')}</span><span className={`mode-chip ${run.provider_mode}`}>{run.provider_mode === 'demo' ? tr('SIMULATED') : run.model_name}</span></div></div>
 
                     <RunWorkflowMap
                       locale={locale}
@@ -401,6 +661,8 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
                       reviewers={run.reviewer_findings}
                       status={run.status}
                       ticketPublished={run.ticket_comment_published}
+                      syntheticTest={run.execution_mode === 'synthetic_test'}
+                      publicationSimulated={syntheticPublicationCompleted}
                       publishAvailable={selected.source === 'jira-service-management' && Boolean(integrations?.jira_configured)}
                     />
 
@@ -422,33 +684,41 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
 
                     {run.verifier_findings.length > 0 && <section className="verifier-panel" aria-labelledby="verifier-title"><div className="section-label" id="verifier-title">{tr('INDEPENDENT VERIFIER')} · {run.provider_mode === 'live' ? tr('LIVE MODEL') : tr('DEMO MODE')}</div><ul>{run.verifier_findings.map((finding, index) => <li key={`${index}-${finding}`}>{finding}</li>)}</ul><small>{tr('The verifier cannot edit or approve the response. Findings are advisory and visible for human review.')}</small></section>}
 
-                    {run.workflow_id && executionSteps.length > 0 && <div className="execution-record-heading"><span>{tr('Execution record')}</span><small>{tr('Saved stage checkpoints')} · {tr('Attempt')} {latestExecutionAttempt}</small></div>}
-                    <div className="process-track">
-                      {run.stages.map((stage, index) => {
-                        const stageStep = latestExecutionSteps.get(index)
-                        return <div className={`process-step ${stage.status}`} key={`${stage.id}-${index}`}><div className="step-marker">{stage.status === 'complete' ? <Check size={12} /> : stage.status === 'pending' ? <UserRound size={12} /> : <span>{index + 1}</span>}</div><div className="step-copy"><b>{stage.label}</b><small>{stage.actor}</small><small className="step-detail">{stage.detail}</small>{stageStep && <small className="step-checkpoint"><Clock3 size={11} /> {stageStep.elapsed_ms.toLocaleString(locale === 'fr' ? 'fr-FR' : 'en-US')} ms</small>}</div>{index < run.stages.length - 1 && <div className="step-line" />}</div>
-                      })}
-                    </div>
-
-                    <section className="run-audit" aria-labelledby="run-audit-title">
-                      <div className="run-audit-heading"><div><span className="section-label" id="run-audit-title">{tr('Local run activity')}</span><p>{tr('Metadata only · local operator · not tamper-evident')}</p></div><Clock3 size={15} /></div>
-                      {runAuditLoading ? <p className="run-audit-empty" role="status">{tr('Loading run activity…')}</p> : runAuditError ? <p className="run-audit-empty" role="status">{tr('Run activity could not be loaded.')}</p> : runAuditEvents.length === 0
-                        ? <p className="run-audit-empty">{tr('No recorded run activity yet.')}</p>
-                        : <ol className="run-audit-list">{runAuditEvents.map((event) => <li key={event.event_id}>
-                          <span className={`run-audit-mark ${event.event_type.startsWith('publish.') ? 'publish' : event.event_type.startsWith('decision.') ? 'decision' : ''}`} aria-hidden="true" />
-                          <div className="run-audit-copy"><b>{tr(event.event_type)}</b><small><time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleString(locale === 'fr' ? 'fr-FR' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' })}</time>{event.to_status ? ` · ${tr(event.to_status)}` : ''}{typeof event.score === 'number' ? ` · ${event.score.toFixed(1)}/10` : ''}{event.decision_version !== undefined ? ` · ${tr('Approval version')} ${event.decision_version}` : ''}{event.outcome ? ` · ${tr(event.outcome)}` : ''}</small></div>
-                        </li>)}</ol>}
+                    <section className="run-timeline" aria-labelledby="run-timeline-title">
+                      <div className="run-timeline-heading"><div><span className="section-label" id="run-timeline-title">{tr('Run timeline')}</span><p>{tr('Recorded stage checkpoints and run events · metadata only')}</p></div><Clock3 size={15} /></div>
+                      {runAuditLoading || (Boolean(run.workflow_id) && executionRecord?.runId !== run.id) ? <p className="run-timeline-empty" role="status">{tr('Loading run timeline…')}</p> : runAuditError ? <p className="run-timeline-empty" role="status">{tr('Run activity could not be loaded.')}</p> : runTimeline.length === 0
+                        ? <p className="run-timeline-empty">{tr('No recorded run activity yet.')}</p>
+                        : <ol className="run-timeline-list" aria-label={tr('Run timeline')}>
+                          {runTimeline.map((item) => {
+                            const event = item.event
+                            return <li className={`run-timeline-item ${item.kind}`} key={item.key}>
+                              <span className={`run-timeline-mark ${event?.event_type.startsWith('publish.') ? 'publish' : event?.event_type.startsWith('decision.') ? 'decision' : event?.event_type.startsWith('model.') ? 'model' : ''}`} aria-hidden="true" />
+                              <div className="run-timeline-copy">
+                                <div className="run-timeline-title"><b>{tr(item.title)}</b>{item.status && <span className={`timeline-status ${item.status}`}>{tr(item.status)}</span>}</div>
+                                <small><time dateTime={item.occurredAt}>{new Date(item.occurredAt).toLocaleString(locale === 'fr' ? 'fr-FR' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' })}</time>{item.attempt !== undefined ? ` · ${tr('Attempt')} ${item.attempt}` : ''}{item.elapsedMs !== undefined ? ` · ${item.elapsedMs.toLocaleString(locale === 'fr' ? 'fr-FR' : 'en-US')} ms` : ''}{event?.to_status ? ` · ${tr(event.to_status)}` : ''}{typeof event?.score === 'number' ? ` · ${event.score.toFixed(1)}/10` : ''}{event?.decision_version !== undefined ? ` · ${tr('Approval version')} ${event.decision_version}` : ''}{typeof event?.model_calls_delta === 'number' ? ` · ${tr('Model calls')} +${event.model_calls_delta}` : ''}{event?.outcome ? ` · ${tr(event.outcome)}` : ''}</small>
+                                {item.detail && <p>{tr(item.detail)}</p>}
+                              </div>
+                            </li>
+                          })}
+                        </ol>}
                     </section>
 
                     <div className="result-grid">
                       <div className="result-main">
                         <div className="result-heading"><div><span className="section-label">{tr('RESPONSE DRAFT')}</span><h4>{tr('Suggested reply')}</h4></div><span className="draft-badge"><LockKeyhole size={12} /> {tr('Draft only')}</span></div>
-                        <textarea className="draft-editor" value={draft || run.draft} onChange={(event) => setDraft(event.target.value)} readOnly={run.status !== 'awaiting_human'} aria-label={tr('Suggested customer response')} />
+                        <textarea className="draft-editor" value={draft || run.draft} onChange={(event) => setDraft(event.target.value)} readOnly={run.status !== 'awaiting_human' || !canApprove} aria-label={tr('Suggested customer response')} />
                         <div className="draft-footer"><span><FileSearch size={13} /> {tr('Grounded in')} {run.evidence.length} {tr(run.evidence.length === 1 ? 'knowledge source' : 'knowledge sources')}</span><span>{(draft || run.draft).length} {tr('characters')}</span></div>
                         <div className="evidence-list">{run.evidence.map((item) => <div className="evidence-item" key={item.id}><span className="evidence-icon"><FileSearch size={14} /></span><span><b>{item.title}</b><small>{item.id} · {item.category === 'confluence' ? `${tr('Confluence page')} · ${item.space_key ?? ''} · ${tr('Version')} ${item.source_version ?? '—'}` : item.id.startsWith('LOCAL-') ? tr('Operator knowledge') : tr('Synthetic demo knowledge')}{item.last_modified ? ` · ${item.last_modified}` : ''}</small></span><ArrowDownRight size={14} /></div>)}</div>
-                      {run.status === 'awaiting_human' && <div className="human-actions"><div><span className="human-indicator"><UserRound size={14} /></span><span><b>{tr('Your decision')}</b><small>{tr('Saving an edit re-runs review; approval and external sending stay separate.')} {run.revision_count >= 3 ? tr('Revision limit reached; start a new workflow.') : ''}</small></span></div><div className="action-buttons"><button className="reject-button" onClick={() => submitDecision('reject')} disabled={decisionBusy}>{tr('Reject')}</button><button className="edit-button" onClick={() => submitDecision('edit')} disabled={decisionBusy || !run.draft.trim() || run.revision_count >= 3}>{tr('Save edit & re-review')}</button><button className="approve-button" onClick={() => submitDecision('approve')} disabled={decisionBusy || run.score < 9 || !run.draft.trim()}><Check size={14} /> {run.score < 9 ? tr('Below 9.0 gate') : tr('Approve draft')}</button></div></div>}
+                      {run.status === 'awaiting_human' && (canApprove
+                        ? <div className="human-actions"><div><span className="human-indicator"><UserRound size={14} /></span><span><b>{tr('Your decision')}</b><small>{tr('Saving an edit re-runs review; approval and external sending stay separate.')} {run.revision_count >= 3 ? tr('Revision limit reached; start a new workflow.') : ''}</small></span></div><div className="action-buttons"><button className="reject-button" onClick={() => submitDecision('reject')} disabled={decisionBusy}>{tr('Reject')}</button><button className="edit-button" onClick={() => submitDecision('edit')} disabled={decisionBusy || !run.draft.trim() || run.revision_count >= 3}>{tr('Save edit & re-review')}</button><button className="approve-button" onClick={() => submitDecision('approve')} disabled={decisionBusy || run.score < 9 || !run.draft.trim()}><Check size={14} /> {run.score < 9 ? tr('Below 9.0 gate') : tr('Approve draft')}</button></div></div>
+                        : <div className="human-actions"><div><span className="human-indicator"><ShieldCheck size={14} /></span><span><b>{locale === 'fr' ? 'Décision réservée à un approbateur' : 'Decision requires an approver'}</b><small>{locale === 'fr' ? 'Votre rôle permet de consulter ce brouillon. Un approbateur de cet espace doit le valider ou le refuser.' : 'Your role allows you to review this draft. A workspace Approver must accept or reject it.'}</small></span></div></div>)}
                         {run.human_decision && <div className={`decision-banner ${run.status}`}><CheckCheck size={15} />{run.human_decision}<span>{tr('· no customer send')}</span></div>}
-                        {(run.status === 'approved' || run.status === 'edited') && selected.source === 'jira-service-management' && !run.ticket_comment_published && <div className="publish-confirm"><div><b>{tr('Separate confirmation required')}</b><small>{tr('This will add a public comment to')} {selected.external_key}. {tr('Review the exact text above first.')}</small></div><button className="approve-button" onClick={publishTicketReply} disabled={decisionBusy}><MessageSquareText size={13} /> {tr('Publish public reply')}</button></div>}
+                        {(run.status === 'approved' || run.status === 'edited') && selected.source === 'jira-service-management' && run.ticket_comment_outcome === 'failed' && <div className="decision-banner rejected"><X size={15} />{tr('Jira rejected the reply. No comment was accepted. Correct the Jira issue or connection, then start and approve a fresh run.')}</div>}
+                        {(run.status === 'approved' || run.status === 'edited') && selected.source === 'jira-service-management' && !run.ticket_comment_published && canApprove && run.ticket_comment_outcome === 'unknown' && <div className="publish-confirm publish-reconcile"><div><b>{tr('Unresolved Jira publication')}</b><small>{tr('Inspect the ticket and confirm the exact approved reply is already there. This records the result; it does not send another comment.')}</small></div><label>{tr('Jira comment ID')}<input value={reconcileCommentId} onChange={(event) => setReconcileCommentId(event.target.value)} maxLength={128} autoComplete="off" /></label><label className="reconcile-confirm-check"><input type="checkbox" checked={reconcileConfirmed} onChange={(event) => setReconcileConfirmed(event.target.checked)} />{tr('I inspected Jira and confirmed this reply was published.')}</label><button className="approve-button" onClick={reconcileTicketReply} disabled={decisionBusy || !reconcileConfirmed || !reconcileCommentId.trim()}><CheckCheck size={13} /> {tr('Record verified publication')}</button></div>}
+                        {(run.status === 'approved' || run.status === 'edited') && selected.source === 'jira-service-management' && !run.ticket_comment_published && canApprove && run.ticket_comment_outcome === 'not_started' && <div className="publish-confirm"><div><b>{tr('Separate confirmation required')}</b><small>{tr('This will add a public comment to')} {selected.external_key}. {tr('Review the exact text above first.')}</small></div><button className="approve-button" onClick={publishTicketReply} disabled={decisionBusy}><MessageSquareText size={13} /> {tr('Publish public reply')}</button></div>}
+                        {run.status === 'approved' && run.execution_mode === 'synthetic_test' && !syntheticPublicationCompleted && canApprove && <div className="publish-confirm"><div><b>{tr('Demo publication only')}</b><small>{tr('This records the approved draft as a demo event only. It does not create a Jira or ServiceNow comment or write.')}</small></div><button className="approve-button" onClick={simulateDemoPublication} disabled={decisionBusy}><MessageSquareText size={13} /> {tr('Simulate publication')}</button></div>}
+                        {syntheticPublicationCompleted && <div className="decision-banner approved"><CheckCheck size={15} />{tr('Demo publication completed · no ITSM write')}</div>}
+                        {(run.status === 'approved' || run.status === 'edited') && selected.source === 'servicenow' && canApprove && <div className="publish-confirm"><div><b>{tr('ServiceNow draft approved')}</b><small>{tr('ServiceNow is read-only in this build. Copy the approved draft into ServiceNow manually; automatic updates are not enabled.')}</small></div></div>}
                         {run.ticket_comment_published && <div className="decision-banner approved"><CheckCheck size={15} />{tr('Public reply published to')} {selected.external_key}<span>{run.ticket_comment_id ? `${tr('· comment')} ${run.ticket_comment_id}` : ''}</span></div>}
                       </div>
                       <aside className="review-column">
@@ -462,13 +732,13 @@ const jiraKnowledgeReady = selected?.source !== 'jira-service-management' || (
                 </div>
               </>}
             </section>
-          </div>
-          <footer className="page-footer"><span><ShieldCheck size={14} />{integrations?.jira_configured ? tr('Jira Service Management connected · human-reviewed') : tr('Synthetic data · local prototype')}</span><span>Support Workflow Studio <span className="footer-separator">/</span> v0.1</span></footer>
+          </div>}
+          <footer className="page-footer"><span><ShieldCheck size={14} />{integrations?.jira_configured ? tr('Jira Service Management connected · human-reviewed') : tr('Synthetic data · local prototype')}</span><span className="page-footer-account">{runnerAuth.snapshot.enabled && runnerAuth.snapshot.authenticated && <><span>{runnerAuth.snapshot.email} · {runnerAuth.snapshot.role}</span><button onClick={() => clearRunnerWorkspace()}>{locale === 'fr' ? 'Se déconnecter' : 'Sign out'}</button></>}<span>Support Workflow Studio <span className="footer-separator">/</span> v0.1</span></span></footer>
         </div>
       </main>
 
       {showIntake && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowIntake(false) }}><form className="intake-modal" onSubmit={submitIntake} lang={locale}><div className="modal-head"><div><span className="section-label">{tr('SYNTHETIC CASE INTAKE')}</span><h2>{tr('Add a lab request')}</h2></div><button className="icon-button" type="button" onClick={() => setShowIntake(false)} aria-label={tr('Close')}><X size={18} /></button></div><p>{tr('Use fictional details only. This local prototype is not approved for customer data.')}</p><label>{tr('Request title')}<input required minLength={4} value={intake.title} onChange={(event) => setIntake({ ...intake, title: event.target.value })} placeholder={tr('Example: Calendar sync stopped')} /></label><label>{tr('Fictional requester')}<input required minLength={2} value={intake.requester} onChange={(event) => setIntake({ ...intake, requester: event.target.value })} placeholder={locale === 'fr' ? 'Camille Martin' : 'Alex Morgan'} /></label><label>{tr('What happened?')}<textarea required minLength={15} value={intake.body} onChange={(event) => setIntake({ ...intake, body: event.target.value })} placeholder={tr('Describe the synthetic support issue...')} /></label><label>{tr('Reported impact')}<input value={intake.impact} onChange={(event) => setIntake({ ...intake, impact: event.target.value })} /></label><div className="modal-actions"><button className="quiet-button" type="button" onClick={() => setShowIntake(false)}>{tr('Cancel')}</button><button className="primary-button" type="submit"><Plus size={15} /> {tr('Add to lab')}</button></div></form></div>}
-      {showSetup && <SetupPanel locale={locale} onClose={() => setShowSetup(false)} onSaved={() => void refreshSetupStatus()} />}
+      {showSetup && <SetupPanel locale={locale} initialStep={setupInitialStep} onClose={() => setShowSetup(false)} onOpenWorkflows={() => { setReturnToSetupAfterWorkflow(true); setSetupInitialStep(5); navigateToSection('workflow') }} onSaved={() => void refreshSetupStatus()} />}
     </div>
   )
 }

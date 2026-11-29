@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Self
 
 import pytest
@@ -11,12 +12,42 @@ from app.providers import ProviderConfig, ProviderError
 class FakeResponse:
     def __init__(self, payload: object) -> None:
         self.payload = payload
+        self.status_code = 200
+        self.headers = {"content-type": "application/json"}
+        self.is_error = False
 
     def raise_for_status(self) -> None:
         return None
 
     def json(self) -> object:
         return self.payload
+
+    async def aiter_raw(self, chunk_size: int | None = None):
+        body = json.dumps(self.payload).encode()
+        for offset in range(0, len(body), chunk_size or len(body) or 1):
+            yield body[offset : offset + (chunk_size or len(body) or 1)]
+
+
+class FakeResponseContext:
+    def __init__(self, response: FakeResponse) -> None:
+        self.response = response
+
+    async def __aenter__(self) -> FakeResponse:
+        return self.response
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
+class MockBodyStream(providers.httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    async def __aiter__(self):
+        yield self.body
+
+    async def aclose(self) -> None:
+        return None
 
 
 class FakeAsyncClient:
@@ -45,6 +76,23 @@ class FakeAsyncClient:
     ) -> FakeResponse:
         self.request = {"url": url, "headers": headers, "json": json}
         return self.response
+
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, object] | None = None,
+    ) -> FakeResponseContext:
+        request = {"url": url, "headers": headers, "json": json}
+        response = self.response
+        if method == "GET":
+            self.model_list_request = {"url": url}
+            response = self.model_response or self.response
+        else:
+            self.request = request
+        return FakeResponseContext(response)
 
     async def get(self, url: str) -> FakeResponse:
         self.model_list_request = {"url": url}
@@ -76,6 +124,15 @@ def test_explicit_demo_mode_overrides_groq_key(monkeypatch) -> None:
 
     assert config.provider == "demo"
     assert config.live is False
+
+
+def test_model_call_cap_is_bounded_and_malformed_configuration_fails_closed(monkeypatch) -> None:
+    monkeypatch.setenv("MODEL_PROVIDER", "demo")
+    monkeypatch.setenv("MAX_MODEL_CALLS_PER_RUN", "1000")
+    assert ProviderConfig.from_env().max_calls == 40
+
+    monkeypatch.setenv("MAX_MODEL_CALLS_PER_RUN", "not-a-number")
+    assert ProviderConfig.from_env().max_calls == 1
 
 
 def test_groq_key_is_not_sent_to_another_compatible_host(monkeypatch) -> None:
@@ -237,7 +294,10 @@ def test_openai_compatible_request_and_response_shape(monkeypatch) -> None:
     assert client.timeout == 9
     assert client.request == {
         "url": "https://llm.example/v1/chat/completions",
-        "headers": {"Authorization": "Bearer synthetic-secret"},
+        "headers": {
+            "Authorization": "Bearer synthetic-secret",
+            "Accept-Encoding": "identity",
+        },
         "json": {
             "model": "synthetic-model",
             "messages": [
@@ -293,6 +353,7 @@ def test_openai_compatible_retries_rate_limit_once(monkeypatch) -> None:
             super().__init__(payload)
             self.status_code = status_code
             self.headers = headers
+            self.is_error = status_code >= 400
 
         def raise_for_status(self) -> None:
             if self.status_code >= 400:
@@ -325,6 +386,19 @@ def test_openai_compatible_retries_rate_limit_once(monkeypatch) -> None:
             response = self.responses[self.calls]
             self.calls += 1
             return response
+
+        def stream(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, object] | None = None,
+        ) -> FakeResponseContext:
+            self.request = {"url": url, "headers": headers, "json": json}
+            response = self.responses[self.calls]
+            self.calls += 1
+            return FakeResponseContext(response)
 
     client = RetryClient()
     sleeps: list[float] = []
@@ -381,6 +455,7 @@ def test_anthropic_request_extracts_only_text_blocks(monkeypatch) -> None:
             "x-api-key": "synthetic-secret",
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
+            "Accept-Encoding": "identity",
         },
         "json": {
             "model": "synthetic-claude",
@@ -435,7 +510,10 @@ def test_ollama_local_native_api_needs_no_key_or_external_consent(monkeypatch) -
     assert client.model_list_request == {"url": "http://127.0.0.1:11434/api/tags"}
     assert client.request == {
         "url": "http://127.0.0.1:11434/api/chat",
-        "headers": {"content-type": "application/json"},
+        "headers": {
+            "content-type": "application/json",
+            "Accept-Encoding": "identity",
+        },
         "json": {
             "model": "installed-model",
             "stream": False,
@@ -540,3 +618,338 @@ def test_openai_compatible_rejects_remote_plain_http_before_request(
     with pytest.raises(ProviderError, match="must use HTTPS"):
         asyncio.run(providers.generate(config, "System", "Prompt"))
     assert client.request is None
+
+
+def test_provider_connection_check_reads_selected_model_without_inference(monkeypatch) -> None:
+    class CatalogResponse(FakeResponse):
+        def __init__(self):
+            super().__init__({"id": "synthetic-model"})
+
+    class CatalogClient:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+            self.request = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def stream(self, method, url, *, headers, json=None):
+            self.request = {"url": url, "headers": headers}
+            return FakeResponseContext(CatalogResponse())
+
+    fake = CatalogClient()
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: fake)
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-secret",
+        base_url="https://llm.example/v1",
+        timeout=5,
+        max_calls=4,
+    )
+
+    result = asyncio.run(providers.check_provider_connection(config))
+
+    assert result["status"] == "ready"
+    assert result["inference_sent"] is False
+    assert result["ticket_content_sent"] is False
+    assert fake.request == {
+        "url": "https://llm.example/v1/models/synthetic-model",
+        "headers": {
+            "Authorization": "Bearer synthetic-secret",
+            "Accept-Encoding": "identity",
+        },
+    }
+
+
+def test_provider_connection_check_demo_never_opens_http_client(monkeypatch) -> None:
+    monkeypatch.setattr(
+        providers.httpx,
+        "AsyncClient",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected HTTP")),
+    )
+    result = asyncio.run(
+        providers.check_provider_connection(
+            ProviderConfig(
+                provider="demo",
+                model="Synthetic workflow model",
+                api_key="",
+                base_url="",
+                timeout=5,
+                max_calls=1,
+            )
+        )
+    )
+    assert result["status"] == "ready"
+    assert result["inference_sent"] is False
+
+
+def test_provider_connection_check_anthropic_uses_model_metadata_only(monkeypatch) -> None:
+    class CatalogResponse(FakeResponse):
+        def __init__(self):
+            super().__init__({"id": "claude-synthetic"})
+
+    class CatalogClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def stream(self, method, url, *, headers, json=None):
+            self.request = {"url": url, "headers": headers}
+            return FakeResponseContext(CatalogResponse())
+
+    client = CatalogClient()
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **_kwargs: client)
+    config = ProviderConfig(
+        provider="anthropic",
+        model="claude-synthetic",
+        api_key="synthetic-secret",
+        base_url="",
+        timeout=5,
+        max_calls=1,
+    )
+
+    result = asyncio.run(providers.check_provider_connection(config))
+
+    assert result["status"] == "ready"
+    assert result["ticket_content_sent"] is False
+    assert client.request == {
+        "url": "https://api.anthropic.com/v1/models/claude-synthetic",
+        "headers": {
+            "x-api-key": "synthetic-secret",
+            "anthropic-version": "2023-06-01",
+            "Accept-Encoding": "identity",
+        },
+    }
+    assert "synthetic-secret" not in repr(result)
+
+
+def test_provider_connection_check_ollama_uses_only_loopback_catalog(monkeypatch) -> None:
+    class CatalogResponse(FakeResponse):
+        def __init__(self):
+            super().__init__({"models": [{"name": "installed-model", "size": 20_000_000}]})
+
+    class CatalogClient:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def stream(self, method, url, *, headers, json=None):
+            self.request = {"url": url, "headers": headers}
+            return FakeResponseContext(CatalogResponse())
+
+    client = CatalogClient()
+    options: dict[str, object] = {}
+
+    def make_client(**kwargs):
+        options.update(kwargs)
+        return client
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", make_client)
+    config = ProviderConfig(
+        provider="ollama-local",
+        model="installed-model",
+        api_key="",
+        base_url="http://127.0.0.1:11434",
+        timeout=5,
+        max_calls=1,
+    )
+
+    result = asyncio.run(providers.check_provider_connection(config))
+
+    assert result["status"] == "ready"
+    assert result["ticket_content_sent"] is False
+    assert options["trust_env"] is False
+    assert client.request == {
+        "url": "http://127.0.0.1:11434/api/tags",
+            "headers": {"Accept-Encoding": "identity"},
+    }
+
+
+def test_provider_response_refuses_declared_oversize_without_reading(monkeypatch) -> None:
+    class TrackingResponse(FakeResponse):
+        def __init__(self) -> None:
+            super().__init__({"id": "synthetic"})
+            self.headers = {"content-length": "33", "content-type": "application/json"}
+            self.read_started = False
+
+        async def aiter_raw(self, chunk_size: int | None = None):
+            self.read_started = True
+            yield b"{}"
+
+    monkeypatch.setattr(providers, "_MAX_MODEL_RESPONSE_BYTES", 32)
+    response = TrackingResponse()
+
+    with pytest.raises(ProviderError, match="size limit"):
+        asyncio.run(providers._read_bounded_json(response))
+
+    assert response.read_started is False
+
+
+def test_provider_response_stops_after_streamed_body_crosses_limit(monkeypatch) -> None:
+    class ChunkedResponse(FakeResponse):
+        def __init__(self) -> None:
+            super().__init__({})
+            self.headers = {"content-type": "application/json"}
+            self.yielded: list[bytes] = []
+
+        async def aiter_raw(self, chunk_size: int | None = None):
+            for chunk in (b"1234", b"5678", b"9", b"must-not-read"):
+                self.yielded.append(chunk)
+                yield chunk
+
+    monkeypatch.setattr(providers, "_MAX_MODEL_RESPONSE_BYTES", 8)
+    response = ChunkedResponse()
+
+    with pytest.raises(ProviderError, match="size limit"):
+        asyncio.run(providers._read_bounded_json(response))
+
+    assert response.yielded == [b"1234", b"5678", b"9"]
+
+
+def test_provider_response_rejects_deeply_nested_json() -> None:
+    class NestedJsonResponse(FakeResponse):
+        def __init__(self) -> None:
+            super().__init__({})
+            self.headers = {"content-type": "application/json"}
+
+        async def aiter_raw(self, chunk_size: int | None = None):
+            yield b"[" * 10_000 + b"0" + b"]" * 10_000
+
+    with pytest.raises(ProviderError, match="invalid JSON"):
+        asyncio.run(providers._read_bounded_json(NestedJsonResponse()))
+
+
+def test_generation_fails_closed_on_oversized_provider_response(monkeypatch) -> None:
+    response = FakeResponse({"choices": [{"message": {"content": "Draft"}}]})
+    response.headers = {
+        "content-length": str(providers._MAX_MODEL_RESPONSE_BYTES + 1),
+        "content-type": "application/json",
+    }
+    client = FakeAsyncClient(response=response, timeout=5)
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://llm.example/v1",
+        timeout=5,
+        max_calls=1,
+        external_ticket_consent=True,
+    )
+
+    with pytest.raises(ProviderError, match="size limit"):
+        asyncio.run(providers.generate(config, "System", "Prompt"))
+
+
+@pytest.mark.parametrize(
+    "headers, message",
+    [
+        (
+            {"content-length": str(providers._MAX_MODEL_RESPONSE_BYTES + 1)},
+            "size limit",
+        ),
+        ({"content-encoding": "gzip"}, "content encoding"),
+    ],
+)
+def test_httpx_stream_rejects_oversized_or_compressed_model_responses(
+    monkeypatch, headers: dict[str, str], message: str
+) -> None:
+    real_async_client = providers.httpx.AsyncClient
+    transport = providers.httpx.MockTransport(
+        lambda _request: providers.httpx.Response(
+            200,
+            headers={"content-type": "application/json", **headers},
+            stream=MockBodyStream(b'{"choices":[{"message":{"content":"draft"}}]}'),
+        )
+    )
+    monkeypatch.setattr(
+        providers.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
+    )
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://llm.example/v1",
+        timeout=5,
+        max_calls=1,
+        external_ticket_consent=True,
+    )
+
+    with pytest.raises(ProviderError, match=message):
+        asyncio.run(providers.generate(config, "System", "Prompt"))
+
+
+def test_httpx_stream_parses_a_bounded_model_response(monkeypatch) -> None:
+    real_async_client = providers.httpx.AsyncClient
+    transport = providers.httpx.MockTransport(
+        lambda _request: providers.httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=MockBodyStream(
+                b'{"choices":[{"message":{"content":"bounded draft"}}]}'
+            ),
+        )
+    )
+    monkeypatch.setattr(
+        providers.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
+    )
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://llm.example/v1",
+        timeout=5,
+        max_calls=1,
+        external_ticket_consent=True,
+    )
+
+    assert asyncio.run(providers.generate(config, "System", "Prompt")) == "bounded draft"
+
+
+def test_provider_connection_check_marks_oversized_catalog_as_invalid(monkeypatch) -> None:
+    real_async_client = providers.httpx.AsyncClient
+    transport = providers.httpx.MockTransport(
+        lambda _request: providers.httpx.Response(
+            200,
+            headers={
+                "content-type": "application/json",
+                "content-length": str(providers._MAX_MODEL_RESPONSE_BYTES + 1),
+            },
+            stream=MockBodyStream(b'{"id":"synthetic-model"}'),
+        )
+    )
+    monkeypatch.setattr(
+        providers.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
+    )
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://llm.example/v1",
+        timeout=5,
+        max_calls=1,
+    )
+
+    result = asyncio.run(providers.check_provider_connection(config))
+
+    assert result["status"] == "invalid_response"
+    assert result["endpoint_reachable"] is True
+    assert result["inference_sent"] is False
+    assert result["ticket_content_sent"] is False

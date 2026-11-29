@@ -1,12 +1,22 @@
 # Connector development guide
 
-This guide describes the current adapter boundary and the requirements for adding a connector. The repository currently ships one live ITSM connector: Jira Service Management Cloud. The visual workflow definition API is local. A fail-closed compiler connects only the exact linear starter topology to the existing ticket runtime; it does not yet dispatch arbitrary graphs or execute connector nodes as independent workers.
+This guide describes the current adapter boundary and the requirements for adding a connector. The repository currently ships Jira Service Management Cloud and a read-only ServiceNow incident connector. The visual workflow definition API is local. A fail-closed compiler connects the supported linear starter topology, with optional deterministic ticket normalization, to the existing ticket runtime; it does not yet dispatch arbitrary graphs or execute connector nodes as independent workers.
+
+## ServiceNow adapter status
+
+Setup includes a read-only ServiceNow connection. Operators can discover active assignment groups, verify a selected group with a bounded sample read, save the local connection, and sync incidents into the inbox. The published starter workflow can now bind to ServiceNow and produce a human-reviewed draft: it refreshes the selected incident before drafting and again before approval, confirms each fresh snapshot still belongs to the configured assignment group, and fingerprints the incident's summary, description, status, priority, and raw assignment-group ID. The terminal workflow node is `approval_only`; ServiceNow updates and public replies remain disabled. The connector uses the Table API and OAuth client-credentials flow. It restricts the instance URL to an HTTPS `*.service-now.com` host, incident table names to a safe identifier, assignment-group IDs and record IDs to 32-character `sys_id` values, and response bodies to 1 MiB. OAuth client secrets and access tokens stay in the runner process; responses and error messages do not expose them.
+
+The integration is not yet verified against a customer test instance. It deliberately does not advertise or perform public replies or incident updates. Verify the connection and field access against a test instance before treating it as production-ready. The OAuth client credentials flow and Table API behaviors follow ServiceNow's [client credentials grant workflow](https://www.servicenow.com/docs/r/zurich/platform-security/authentication/client-credentials-grant-workflow.html) and [REST API reference](https://www.servicenow.com/docs/r/yokohama/api-reference/rest-api-explorer/c_RESTAPI.html).
+
+## Jira review snapshot
+
+Before drafting, approval, and publication, the Jira adapter reads the JSM request and retrieves the bounded fields used in review (summary, description, status, priority, issue type, and reporter) through Jira Cloud REST API v3. Its snapshot fingerprint includes all six fields before display truncation, so a change to priority, category, or requester invalidates an earlier review. These Jira operations have not yet been verified against a customer test instance; confirm the configured account can read all selected fields before treating the adapter as production-ready. See Atlassian's [Jira Service Management request API](https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/) and [Jira Cloud issue API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/).
 
 ## Current contracts
 
 The versioned connector contracts are in `backend/app/connector_sdk.py` (`CONNECTOR_SDK_VERSION = "1.0"`). They are part of this repository's Python package; they are not yet published as a separate SDK distribution. `ITSMAdapter` describes normalized ticket operations, and `KnowledgeSourceAdapter` describes read-only connection checks and evidence search. `ConfluenceAdapter` implements the knowledge contract. Knowledge evidence keeps the existing normalized fields, so a new source does not require changing the workflow document format.
 
-`ITSMConnectorRegistry` builds only explicitly registered, trusted in-process adapters. It rejects duplicate or invalid provider IDs, unknown providers, provider identity mismatches, and capabilities outside the SDK vocabulary. `backend/app/itsm.py` registers Jira Service Management at startup and keeps `create_itsm_adapter()` as the app-facing factory. Connector code is operator-supplied Python; workspaces cannot register or load code, and there is no automatic plugin discovery.
+`ITSMConnectorRegistry` and `KnowledgeSourceRegistry` build only explicitly registered, trusted in-process adapters. Both reject duplicate or invalid provider IDs, unknown providers, provider identity mismatches, and capabilities outside their SDK vocabulary. The knowledge registry requires read-only `search` capability and rejects write capabilities. `backend/app/itsm.py` registers Jira Service Management and ServiceNow, while `backend/app/knowledge.py` registers Confluence Cloud and exposes `create_knowledge_adapter()`. Connector code is operator-supplied Python; workspaces cannot register or load code, and there is no automatic plugin discovery.
 
 An ITSM implementation declares a stable `provider_id` and only the capabilities it actually implements, then provides:
 
@@ -21,6 +31,8 @@ An ITSM implementation declares a stable `provider_id` and only the capabilities
 
 The supported ITSM capability IDs are `workspace_discovery`, `queue_discovery`, `queue_read`, `request_refresh`, and `public_reply`. Keep a connector's credentials out of `CaseRecord`, workflow definitions, user-facing error text, logs, and audit metadata.
 
+Knowledge adapters implement `KnowledgeSourceAdapter` with a stable `provider_id`, a `frozenset` of `connection_check`, `search`, and `versioned_evidence` capabilities as applicable, an async `check_connection()` method that does not send ticket content, and an async `search(ticket_text)` method that returns bounded evidence records. Register a provider factory with `KnowledgeSourceRegistry`; the host application must also add its reviewed setup and consent path before enabling that provider. A registry entry by itself does not expose a connector in the Setup UI or make it production-ready.
+
 ## Failure behavior
 
 - Raise `ITSMConfigurationError` when required configuration or permissions are missing.
@@ -34,7 +46,7 @@ The supported ITSM capability IDs are `workspace_discovery`, `queue_discovery`, 
 
 1. Add a provider-specific configuration type with secret fields excluded from representation and serialization.
 2. Implement `ITSMAdapter` and declare the exact capabilities the connector supports. Do not advertise queue reads, refresh, or public replies unless each operation is implemented and verified.
-3. Register the provider with an explicit `ITSMConnectorRegistry` instance used by the host application; unknown names must continue to fail closed. Do not load tenant-selected Python modules or arbitrary entry points.
+3. Register an ITSM provider with `ITSMConnectorRegistry`, or a read-only knowledge provider with `KnowledgeSourceRegistry`; unknown names must continue to fail closed. Do not load tenant-selected Python modules or arbitrary entry points.
 4. Add synthetic HTTP fixtures and contract tests for bounded pagination, malformed responses, unauthorized access, rate limits, stale source data, public/private reply visibility, and uncertain write outcomes.
 5. Keep connection discovery read-only. Test least-privilege scopes and document the vendor role needed for each capability.
 6. Add setup UI and documentation only after the adapter and its tests pass. Live validation must use a test tenant with synthetic tickets.

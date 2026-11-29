@@ -8,17 +8,45 @@ from types import SimpleNamespace
 import pytest
 from app.control_plane.auth import Principal
 from app.control_plane.session_tokens import (
+    SESSION_TTL_SECONDS,
     SessionSigningConfig,
     SessionTokenConfigurationError,
     SessionTokenInvalid,
+    _validate_session_lifetime,
     issue_workspace_session,
     verify_workspace_session,
+    verify_workspace_session_with_signing_config,
 )
 
 
 def _base64url_integer(value: int) -> str:
     raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+@pytest.mark.parametrize(
+    "lifetime",
+    [1, 45, SESSION_TTL_SECONDS],
+)
+def test_runner_session_lifetime_accepts_only_short_valid_windows(lifetime: int) -> None:
+    _validate_session_lifetime({"iat": 1_000, "exp": 1_000 + lifetime})
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"iat": 1_000, "exp": 1_000 + SESSION_TTL_SECONDS + 1},
+        {"iat": 1_000, "exp": 1_000},
+        {"iat": True, "exp": 1_001},
+        {"iat": 1_000, "exp": False},
+        {"iat": "1000", "exp": 1_001},
+    ],
+)
+def test_runner_session_lifetime_rejects_invalid_or_overlong_claims(
+    claims: dict[str, object],
+) -> None:
+    with pytest.raises(SessionTokenInvalid, match="lifetime"):
+        _validate_session_lifetime(claims)
 
 
 @pytest.fixture
@@ -54,6 +82,7 @@ def test_workspace_session_is_short_lived_and_bound_to_workspace_and_runner(
         workspace_id="b" * 32,
         runner_id="a" * 32,
         role="Approver",
+        membership_generation="2a0a4c5f-8d6b-4fb3-9a55-04f23ac51f18",
         config=config,
         now=now,
     )
@@ -73,9 +102,20 @@ def test_workspace_session_is_short_lived_and_bound_to_workspace_and_runner(
 
     assert claims["sub"] == principal.subject
     assert claims["role"] == "Approver"
+    assert claims["membership_generation"] == "2a0a4c5f-8d6b-4fb3-9a55-04f23ac51f18"
     assert claims["exp"] == expires_at
     assert claims["exp"] - claims["iat"] == 180
     assert claims["jti"]
+    locally_verified = verify_workspace_session_with_signing_config(
+        token, config=config
+    )
+    assert locally_verified["sub"] == principal.subject
+    with pytest.raises(SessionTokenInvalid):
+        verify_workspace_session_with_signing_config(
+            token,
+            config=config,
+            audience="d" * 32,
+        )
     with pytest.raises(SessionTokenInvalid):
         verify_workspace_session(
             token,
@@ -106,6 +146,7 @@ def test_workspace_session_expiry_cannot_outlive_identity_token(session_material
         workspace_id="b" * 32,
         runner_id="a" * 32,
         role="Operator",
+        membership_generation="2a0a4c5f-8d6b-4fb3-9a55-04f23ac51f18",
         config=config,
         now=now,
     )
@@ -153,6 +194,7 @@ def test_workspace_session_requires_identity_expiry(session_material) -> None:
             workspace_id="b" * 32,
             runner_id="a" * 32,
             role="Operator",
+            membership_generation="2a0a4c5f-8d6b-4fb3-9a55-04f23ac51f18",
             config=config,
             now=now,
         )

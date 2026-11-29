@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 
 import pytest
+from app import backup as backup_cli
 from app.backup import create_backup, restore_backup
 from app.fixtures import demo_cases
 from app.store import LocalStore
@@ -70,4 +72,50 @@ def test_corrupt_backup_does_not_replace_an_existing_target(tmp_path) -> None:
         restore_backup(source, target, replace=True)
 
     assert LocalStore(target).load_cases() == {case.id: case}
+
+
+@pytest.mark.parametrize("command", ["create", "restore"])
+def test_backup_cli_refuses_sqlite_fallback_when_postgres_is_active(
+    command: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "snapshot.sqlite3"
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL", "postgresql://db.example.test/support")
+    monkeypatch.setattr(sys, "argv", ["app.backup", command, str(destination)])
+    monkeypatch.setattr(
+        backup_cli,
+        "create_backup",
+        lambda *_args, **_kwargs: pytest.fail("SQLite backup must be blocked before file access"),
+    )
+    monkeypatch.setattr(
+        backup_cli,
+        "restore_backup",
+        lambda *_args, **_kwargs: pytest.fail("SQLite restore must be blocked before file access"),
+    )
+
+    with pytest.raises(SystemExit, match="PostgreSQL is the active runner store"):
+        backup_cli.main()
+
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("command", ["create", "restore"])
+def test_backup_cli_requires_explicit_sqlite_only_opt_in_for_postgres(
+    command: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.sqlite3"
+    destination = tmp_path / "snapshot.sqlite3"
+    LocalStore(source)
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL", "postgresql://db.example.test/support")
+    if command == "create":
+        argv = [
+            "app.backup", "create", str(destination), "--source", str(source), "--sqlite-only"
+        ]
+    else:
+        argv = [
+            "app.backup", "restore", str(source), "--destination", str(destination), "--sqlite-only"
+        ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert backup_cli.main() == 0
+    assert destination.is_file()
 

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from itertools import pairwise
 
 import pytest
+from fastapi import HTTPException
+
 from app import execution_plan
 from app.execution_plan import ExecutionPlanError, compile_published_workflow
 from app.providers import ProviderConfig
@@ -15,7 +19,6 @@ from app.workflow_definitions import (
     WorkflowNode,
     publish_workflow,
 )
-from fastapi import HTTPException
 
 NODE_TYPES = (
     "ticket.trigger",
@@ -28,7 +31,10 @@ NODE_TYPES = (
 )
 
 
-def starter(*, extra_edge: bool = False, model_ref: str = "demo:Synthetic workflow model") -> WorkflowDefinition:
+def starter(
+    *, extra_edge: bool = False, normalize_ticket: bool = False,
+    model_ref: str = "demo:Synthetic workflow model",
+) -> WorkflowDefinition:
     configs = [
         {"connection_ref": "jira-service-management"},
         {},
@@ -48,6 +54,15 @@ def starter(*, extra_edge: bool = False, model_ref: str = "demo:Synthetic workfl
         WorkflowNode(id=f"node-{index}", type=node_type, name=node_type, config=configs[index])
         for index, node_type in enumerate(NODE_TYPES)
     ]
+    if normalize_ticket:
+        nodes.insert(
+            1,
+            WorkflowNode(
+                id="node-normalize",
+                type="ticket.normalize",
+                name="Normalize ticket",
+            ),
+        )
     edges = [
         WorkflowConnection(id=f"edge-{index}", source=nodes[index].id, target=nodes[index + 1].id)
         for index in range(len(nodes) - 1)
@@ -63,6 +78,77 @@ def starter(*, extra_edge: bool = False, model_ref: str = "demo:Synthetic workfl
         nodes=nodes,
         connections=edges,
     )
+
+
+def synthetic_starter() -> WorkflowDefinition:
+    definition = starter()
+    nodes = list(definition.nodes)
+    nodes[0] = nodes[0].model_copy(
+        update={"config": {"connection_ref": "synthetic-ticket-source"}}
+    )
+    nodes[2] = nodes[2].model_copy(
+        update={"config": {"source_ref": "synthetic-approved-knowledge"}}
+    )
+    nodes[6] = nodes[6].model_copy(
+        update={
+            "config": {
+                "connection_ref": "synthetic-ticket-source",
+                "operation": "simulate_only",
+            }
+        }
+    )
+    return definition.model_copy(update={"nodes": nodes})
+
+
+def routed_starter() -> WorkflowDefinition:
+    base = synthetic_starter()
+    base_nodes = [node for node in base.nodes if node.type != "ai.agent"]
+    agent_nodes = [
+        WorkflowNode(
+            id=f"agent-{level.lower().replace('+', 'plus')}",
+            type="ai.agent",
+            name=f"{level} support agent",
+            config={
+                "role": f"{level} support specialist",
+                "instructions": f"Prepare a bounded {level} support response from approved evidence.",
+                "provider": "demo",
+                "model_ref": "demo:Synthetic workflow model",
+                "allowed_tools": ["knowledge.search"],
+            },
+        )
+        for level in ("N1", "N2", "N3", "N3+")
+    ]
+    nodes = [*base_nodes, *agent_nodes]
+    node_by_type = {node.type: node for node in base_nodes}
+    prefix_types = ("ticket.trigger", "support.triage", "knowledge.search")
+    suffix_types = ("review.verify", "review.human_approval", "itsm.publish")
+    prefix = [node_by_type[node_type] for node_type in prefix_types]
+    suffix = [node_by_type[node_type] for node_type in suffix_types]
+    connections = [
+        WorkflowConnection(id=f"prefix-{index}", source=source.id, target=target.id)
+        for index, (source, target) in enumerate(pairwise(prefix))
+    ]
+    for level, agent in zip(("N1", "N2", "N3", "N3+"), agent_nodes, strict=True):
+        connections.append(
+            WorkflowConnection(
+                id=f"route-{level}",
+                source=prefix[-1].id,
+                target=agent.id,
+                condition=f"support_level:{level}",
+            )
+        )
+        connections.append(
+            WorkflowConnection(
+                id=f"join-{level}",
+                source=agent.id,
+                target=suffix[0].id,
+            )
+        )
+    connections.extend(
+        WorkflowConnection(id=f"suffix-{index}", source=source.id, target=target.id)
+        for index, (source, target) in enumerate(pairwise(suffix))
+    )
+    return base.model_copy(update={"nodes": nodes, "connections": connections})
 
 
 @pytest.fixture
@@ -101,6 +187,166 @@ def test_compiles_exact_published_starter_flow(execution_bindings: ProviderConfi
     assert plan.version == 1
     assert plan.node_ids == tuple(f"node-{index}" for index in range(7))
     assert plan.agent_role == "Support analyst"
+
+
+def test_compiles_optional_ticket_normalization_as_an_executable_step(
+    execution_bindings: ProviderConfig,
+) -> None:
+    published = publish_workflow(starter(normalize_ticket=True))
+
+    plan = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=execution_bindings,
+    )
+
+    assert plan.normalize_ticket is True
+    assert plan.node_ids == (
+        "node-0", "node-normalize", "node-1", "node-2", "node-3",
+        "node-4", "node-5", "node-6",
+    )
+
+
+def test_compiler_derives_run_order_from_connections_not_json_array_order(
+    execution_bindings: ProviderConfig,
+) -> None:
+    definition = starter()
+    shuffled = definition.model_copy(
+        update={
+            "nodes": list(reversed(definition.nodes)),
+            "connections": list(reversed(definition.connections)),
+            "status": "published",
+        }
+    )
+    payload = shuffled.model_dump_json(exclude_none=False)
+    published = PublishedWorkflow(
+        workflow_id=shuffled.id,
+        version=shuffled.version,
+        content_hash=hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+        published_at="2026-11-26T00:00:00+00:00",
+        _payload=payload,
+    )
+
+    plan = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=execution_bindings,
+    )
+
+    assert plan.node_ids == tuple(f"node-{index}" for index in range(7))
+
+
+def test_compiles_complete_support_level_agent_routes(execution_bindings: ProviderConfig) -> None:
+    published = publish_workflow(routed_starter())
+
+    plan = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=execution_bindings,
+        synthetic_test=True,
+    )
+
+    assert [route.support_level for route in plan.agent_routes] == ["N1", "N2", "N3", "N3+"]
+    assert [route.node_id for route in plan.agent_routes] == [
+        "agent-n1", "agent-n2", "agent-n3", "agent-n3plus",
+    ]
+    assert plan.node_ids == (
+        "node-0", "node-1", "node-2", "agent-n1", "agent-n2", "agent-n3",
+        "agent-n3plus", "node-4", "node-5", "node-6",
+    )
+
+
+def test_routed_agents_must_share_the_active_model_and_allowlisted_tool(
+    execution_bindings: ProviderConfig,
+) -> None:
+    definition = routed_starter()
+    nodes = [
+        node.model_copy(
+            update={"config": {**node.config, "provider": "ollama-local"}}
+        )
+        if node.id == "agent-n3"
+        else node
+        for node in definition.nodes
+    ]
+    published = publish_workflow(definition.model_copy(update={"nodes": nodes}))
+
+    with pytest.raises(ExecutionPlanError, match="model binding"):
+        compile_published_workflow(
+            published,
+            expected_version=published.version,
+            expected_content_hash=published.content_hash,
+            provider=execution_bindings,
+            synthetic_test=True,
+        )
+
+
+def test_synthetic_compile_needs_no_live_connector_or_knowledge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JSM_BASE_URL", raising=False)
+    monkeypatch.delenv("JSM_USER_EMAIL", raising=False)
+    monkeypatch.delenv("JSM_API_TOKEN", raising=False)
+    monkeypatch.delenv("JSM_SERVICE_DESK_ID", raising=False)
+    monkeypatch.delenv("JSM_QUEUE_ID", raising=False)
+    monkeypatch.setattr(
+        execution_plan,
+        "knowledge_status",
+        lambda: (_ for _ in ()).throw(AssertionError("live knowledge was checked")),
+    )
+    provider = ProviderConfig(
+        provider="demo", model="Synthetic workflow model", api_key="",
+        base_url="", timeout=1, max_calls=24,
+    )
+    published = publish_workflow(starter())
+
+    plan = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=provider,
+        synthetic_test=True,
+    )
+
+    assert plan.synthetic_test is True
+
+
+def test_explicit_synthetic_bindings_compile_only_in_simulation_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "JSM_BASE_URL",
+        "JSM_USER_EMAIL",
+        "JSM_API_TOKEN",
+        "JSM_SERVICE_DESK_ID",
+        "JSM_QUEUE_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    provider = ProviderConfig(
+        provider="demo", model="Synthetic workflow model", api_key="",
+        base_url="", timeout=1, max_calls=24,
+    )
+    published = publish_workflow(synthetic_starter())
+    plan = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=provider,
+        synthetic_test=True,
+    )
+
+    assert plan.itsm_provider == "synthetic"
+    assert plan.synthetic_test is True
+
+    with pytest.raises(ExecutionPlanError, match="only available for synthetic tests"):
+        compile_published_workflow(
+            published,
+            expected_version=published.version,
+            expected_content_hash=published.content_hash,
+            provider=provider,
+        )
 
 
 def test_rejects_branch_before_execution(execution_bindings: ProviderConfig) -> None:
@@ -148,6 +394,35 @@ def test_binding_fingerprint_changes_with_jira_destination(
     assert initial.bindings_fingerprint != changed.bindings_fingerprint
 
 
+def test_binding_fingerprint_changes_with_per_run_model_call_limit(
+    execution_bindings: ProviderConfig,
+) -> None:
+    published = publish_workflow(starter())
+    initial = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=execution_bindings,
+    )
+    changed_provider = ProviderConfig(
+        provider=execution_bindings.provider,
+        model=execution_bindings.model,
+        api_key=execution_bindings.api_key,
+        base_url=execution_bindings.base_url,
+        timeout=execution_bindings.timeout,
+        max_calls=execution_bindings.max_calls - 1,
+        external_ticket_consent=execution_bindings.external_ticket_consent,
+    )
+    changed = compile_published_workflow(
+        published,
+        expected_version=published.version,
+        expected_content_hash=published.content_hash,
+        provider=changed_provider,
+    )
+
+    assert initial.bindings_fingerprint != changed.bindings_fingerprint
+
+
 def test_rejects_stale_version_hash_or_corrupt_payload(execution_bindings: ProviderConfig) -> None:
     published = publish_workflow(starter())
     with pytest.raises(ExecutionPlanError, match="version changed"):
@@ -180,6 +455,44 @@ def test_rejects_stale_version_hash_or_corrupt_payload(execution_bindings: Provi
         )
 
 
+@pytest.mark.parametrize(
+    ("node_index", "config_key", "value", "expected_issue"),
+    [
+        (5, "required_role", ["Approver"], "Human approval must be assigned"),
+        (6, "operation", {"operation": "public_reply"}, "only supported ITSM publish operation"),
+    ],
+)
+def test_compiler_fails_closed_for_malformed_allowlist_values(
+    execution_bindings: ProviderConfig,
+    node_index: int,
+    config_key: str,
+    value: object,
+    expected_issue: str,
+) -> None:
+    definition = starter()
+    nodes = list(definition.nodes)
+    nodes[node_index] = nodes[node_index].model_copy(
+        update={"config": {**nodes[node_index].config, config_key: value}}
+    )
+    definition = definition.model_copy(update={"nodes": nodes, "status": "published"})
+    payload = definition.model_dump_json(exclude_none=False)
+    published = PublishedWorkflow(
+        workflow_id=definition.id,
+        version=definition.version,
+        content_hash=hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+        published_at="2026-11-26T00:00:00+00:00",
+        _payload=payload,
+    )
+
+    with pytest.raises(ExecutionPlanError, match=expected_issue):
+        compile_published_workflow(
+            published,
+            expected_version=published.version,
+            expected_content_hash=published.content_hash,
+            provider=execution_bindings,
+        )
+
+
 def test_run_endpoint_compiles_snapshot_before_case_lookup(
     tmp_path, monkeypatch: pytest.MonkeyPatch, execution_bindings: ProviderConfig
 ) -> None:
@@ -207,3 +520,193 @@ def test_run_endpoint_compiles_snapshot_before_case_lookup(
     # A successful compile reaches the local case lookup and stops there;
     # the test performs no Jira, knowledge, or model request.
     assert error.value.status_code == 404
+
+
+def test_synthetic_published_run_uses_only_local_fixture_sources(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import main
+    from app import workflow as workflow_runtime
+    from app.fixtures import demo_cases
+    from app.store import LocalStore
+
+    monkeypatch.delenv("JSM_BASE_URL", raising=False)
+    monkeypatch.delenv("JSM_USER_EMAIL", raising=False)
+    monkeypatch.delenv("JSM_API_TOKEN", raising=False)
+    monkeypatch.delenv("JSM_SERVICE_DESK_ID", raising=False)
+    monkeypatch.delenv("JSM_QUEUE_ID", raising=False)
+    monkeypatch.setenv("MODEL_PROVIDER", "demo")
+    monkeypatch.setenv("MODEL_NAME", "Synthetic workflow model")
+    monkeypatch.setenv("KNOWLEDGE_PROVIDER", "confluence")
+    registry = WorkflowRegistry(tmp_path / "workflow.sqlite3")
+    definition = starter()
+    registry.save_draft(definition, expected_revision=None)
+    published = registry.publish_draft(definition, expected_revision=1)
+    case = demo_cases()[0]
+    store = LocalStore(tmp_path / "run-state.sqlite3")
+    store.save_case(case)
+    monkeypatch.setattr(main, "configured_workflow_registry", lambda: registry)
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "CASES", {case.id: case})
+    def external_access_is_forbidden(*_args, **_kwargs):
+        raise AssertionError("Synthetic test attempted external connector access")
+
+    monkeypatch.setattr(main, "create_itsm_adapter", external_access_is_forbidden)
+    monkeypatch.setattr(workflow_runtime, "retrieve_configured", external_access_is_forbidden)
+
+    request = PublishedWorkflowRunRequest(
+        case_id=case.id,
+        workflow_version=published.version,
+        workflow_content_hash=published.content_hash,
+        idempotency_key="synthetic-published-run-1",
+        execution_mode="synthetic_test",
+    )
+    result = asyncio.run(main.start_published_workflow(definition.id, request))
+
+    assert result.execution_mode == "synthetic_test"
+    assert result.provider_mode == "demo"
+    assert result.model_calls == 0
+    assert result.evidence
+    assert all(item["id"].startswith("KB-") for item in result.evidence)
+    assert result.status == "awaiting_human"
+    assert result.ticket_comment_published is False
+
+
+def test_concurrent_synthetic_published_runs_stay_local_and_require_review(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import main
+    from app import workflow as workflow_runtime
+    from app.fixtures import demo_cases
+    from app.store import LocalStore
+
+    for variable in (
+        "JSM_BASE_URL", "JSM_USER_EMAIL", "JSM_API_TOKEN", "JSM_SERVICE_DESK_ID",
+        "JSM_QUEUE_ID", "SERVICENOW_INSTANCE_URL", "SERVICENOW_CLIENT_ID",
+        "SERVICENOW_CLIENT_SECRET", "SERVICENOW_ASSIGNMENT_GROUP_SYS_ID",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("MODEL_PROVIDER", "demo")
+    monkeypatch.setenv("MODEL_NAME", "Synthetic workflow model")
+    monkeypatch.setenv("KNOWLEDGE_PROVIDER", "confluence")
+
+    registry = WorkflowRegistry(tmp_path / "concurrent-workflows.sqlite3")
+    definition = starter()
+    registry.save_draft(definition, expected_revision=None)
+    published = registry.publish_draft(definition, expected_revision=1)
+    store = LocalStore(tmp_path / "concurrent-runs.sqlite3")
+    cases = [
+        demo_cases()[0].model_copy(update={"id": f"LOAD-SYNTH-{index:02d}"})
+        for index in range(12)
+    ]
+    for case in cases:
+        store.save_case(case)
+
+    monkeypatch.setattr(main, "configured_workflow_registry", lambda: registry)
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "CASES", {case.id: case for case in cases})
+    monkeypatch.setattr(main, "RUNS", {})
+
+    def external_access_is_forbidden(*_args, **_kwargs):
+        raise AssertionError("Synthetic concurrent run attempted external access")
+
+    monkeypatch.setattr(main, "create_itsm_adapter", external_access_is_forbidden)
+    monkeypatch.setattr(
+        workflow_runtime, "retrieve_configured", external_access_is_forbidden
+    )
+    requests = [
+        PublishedWorkflowRunRequest(
+            case_id=case.id,
+            workflow_version=published.version,
+            workflow_content_hash=published.content_hash,
+            idempotency_key=f"synthetic-load-{index:02d}",
+            execution_mode="synthetic_test",
+        )
+        for index, case in enumerate(cases)
+    ]
+
+    async def run_all():
+        return await asyncio.gather(*(
+            main.start_published_workflow(definition.id, request)
+            for request in requests
+        ))
+
+    results = asyncio.run(run_all())
+
+    assert len(results) == 12
+    assert {result.case_id for result in results} == {case.id for case in cases}
+    assert all(result.status == "awaiting_human" for result in results)
+    assert all(result.provider_mode == "demo" for result in results)
+    assert all(result.model_calls == 0 for result in results)
+    assert all(result.execution_mode == "synthetic_test" for result in results)
+    assert all(result.ticket_comment_published is False for result in results)
+    assert len(store.load_runs()) == 12
+
+
+def test_duplicate_synthetic_run_requests_return_one_idempotent_run(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import main
+    from app import workflow as workflow_runtime
+    from app.fixtures import demo_cases
+    from app.store import LocalStore
+
+    monkeypatch.delenv("JSM_BASE_URL", raising=False)
+    monkeypatch.delenv("JSM_USER_EMAIL", raising=False)
+    monkeypatch.delenv("JSM_API_TOKEN", raising=False)
+    monkeypatch.delenv("JSM_SERVICE_DESK_ID", raising=False)
+    monkeypatch.delenv("JSM_QUEUE_ID", raising=False)
+    monkeypatch.setenv("MODEL_PROVIDER", "demo")
+    monkeypatch.setenv("MODEL_NAME", "Synthetic workflow model")
+    monkeypatch.setenv("KNOWLEDGE_PROVIDER", "confluence")
+
+    registry = WorkflowRegistry(tmp_path / "idempotent-workflows.sqlite3")
+    definition = starter()
+    registry.save_draft(definition, expected_revision=None)
+    published = registry.publish_draft(definition, expected_revision=1)
+    store = LocalStore(tmp_path / "idempotent-runs.sqlite3")
+    case = demo_cases()[0].model_copy(update={"id": "IDEMPOTENT-SYNTHETIC"})
+    store.save_case(case)
+    monkeypatch.setattr(main, "configured_workflow_registry", lambda: registry)
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "CASES", {case.id: case})
+    monkeypatch.setattr(main, "RUNS", {})
+
+    def external_access_is_forbidden(*_args, **_kwargs):
+        raise AssertionError("Synthetic duplicate run attempted external access")
+
+    monkeypatch.setattr(main, "create_itsm_adapter", external_access_is_forbidden)
+    monkeypatch.setattr(
+        workflow_runtime, "retrieve_configured", external_access_is_forbidden
+    )
+    original_run = main.run_workflow
+    executions = {"count": 0}
+
+    async def count_run(*args, **kwargs):
+        executions["count"] += 1
+        return await original_run(*args, **kwargs)
+
+    monkeypatch.setattr(main, "run_workflow", count_run)
+    request = PublishedWorkflowRunRequest(
+        case_id=case.id,
+        workflow_version=published.version,
+        workflow_content_hash=published.content_hash,
+        idempotency_key="synthetic-duplicate-request",
+        execution_mode="synthetic_test",
+    )
+
+    async def retry_together():
+        return await asyncio.gather(
+            main.start_published_workflow(definition.id, request),
+            main.start_published_workflow(definition.id, request),
+        )
+
+    first, retry = asyncio.run(retry_together())
+
+    assert first.id == retry.id
+    assert executions["count"] == 1
+    assert len(store.load_runs()) == 1
+    events = store.list_run_events(first.id)
+    assert sum(event["event_type"] == "workflow.started" for event in events) == 1
+    assert first.status == "awaiting_human"
+    assert first.ticket_comment_published is False

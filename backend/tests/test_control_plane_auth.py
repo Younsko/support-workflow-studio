@@ -9,7 +9,44 @@ from app.control_plane.auth import (
     OIDCConfig,
     Principal,
     verify_access_token,
+    verify_id_token,
 )
+
+
+def test_oidc_configuration_preserves_exact_issuer_identifier(monkeypatch) -> None:
+    monkeypatch.setenv("CONTROL_PLANE_OIDC_ISSUER", "https://identity.example.test/")
+    monkeypatch.setenv("CONTROL_PLANE_OIDC_AUDIENCE", "support-workflow-api")
+    monkeypatch.setenv(
+        "CONTROL_PLANE_OIDC_JWKS_URI",
+        "https://identity.example.test/.well-known/jwks.json",
+    )
+
+    config = OIDCConfig.from_env()
+
+    assert config.issuer == "https://identity.example.test/"
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "https://identity.example.test/?tenant=x",
+        "https://identity.example.test/#fragment",
+        "https://@identity.example.test",
+        "https://identity.example.test:99999",
+        "https://identity.example.test:invalid",
+        "https://[invalid]/",
+    ],
+)
+def test_oidc_configuration_rejects_malformed_issuer_urls(monkeypatch, issuer: str) -> None:
+    monkeypatch.setenv("CONTROL_PLANE_OIDC_ISSUER", issuer)
+    monkeypatch.setenv("CONTROL_PLANE_OIDC_AUDIENCE", "support-workflow-api")
+    monkeypatch.setenv(
+        "CONTROL_PLANE_OIDC_JWKS_URI",
+        "https://identity.example.test/.well-known/jwks.json",
+    )
+
+    with pytest.raises(RuntimeError, match="issuer must be .*HTTPS URL"):
+        OIDCConfig.from_env()
 
 
 @pytest.fixture
@@ -95,3 +132,70 @@ def test_oidc_verifier_rejects_tokens_with_unapproved_algorithm(
 
     with pytest.raises(AuthenticationError):
         verify_access_token(token, config, jwks_client=resolver)
+
+
+def test_oidc_id_token_verifier_binds_client_and_nonce(signing_material) -> None:
+    jwt, key, claims, _, resolver, config = signing_material
+    now = int(datetime.now(UTC).timestamp())
+    id_claims = {
+        "iss": config.issuer,
+        "aud": "support-browser-client",
+        "sub": claims["sub"],
+        "iat": now,
+        "exp": now + 300,
+        "nonce": "N" * 43,
+    }
+    token = jwt.encode(id_claims, key, algorithm="RS256", headers={"kid": "test-key"})
+
+    assert verify_id_token(
+        token,
+        config,
+        client_id="support-browser-client",
+        expected_nonce="N" * 43,
+        jwks_client=resolver,
+    ) == (claims["sub"], now + 300)
+
+    with pytest.raises(AuthenticationError):
+        verify_id_token(
+            token,
+            config,
+            client_id="another-browser-client",
+            expected_nonce="N" * 43,
+            jwks_client=resolver,
+        )
+    with pytest.raises(AuthenticationError):
+        verify_id_token(
+            token,
+            config,
+            client_id="support-browser-client",
+            expected_nonce="X" * 43,
+            jwks_client=resolver,
+        )
+
+
+def test_oidc_id_token_verifier_rejects_wrong_authorized_party(signing_material) -> None:
+    jwt, key, claims, _, resolver, config = signing_material
+    now = int(datetime.now(UTC).timestamp())
+    token = jwt.encode(
+        {
+            "iss": config.issuer,
+            "aud": ["support-browser-client", "another-client"],
+            "azp": "another-client",
+            "sub": claims["sub"],
+            "iat": now,
+            "exp": now + 300,
+            "nonce": "N" * 43,
+        },
+        key,
+        algorithm="RS256",
+        headers={"kid": "test-key"},
+    )
+
+    with pytest.raises(AuthenticationError):
+        verify_id_token(
+            token,
+            config,
+            client_id="support-browser-client",
+            expected_nonce="N" * 43,
+            jwks_client=resolver,
+        )

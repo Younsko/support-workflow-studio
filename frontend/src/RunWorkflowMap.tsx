@@ -1,6 +1,6 @@
 import {
   ArrowRight, Check, CircleDot, ClipboardCheck, FileSearch, GitBranch,
-  Inbox, LockKeyhole, MessageSquareText, RotateCcw, ShieldCheck, Sparkles, UserRound,
+  FileCheck2, Inbox, LockKeyhole, MessageSquareText, RotateCcw, ShieldCheck, Sparkles, UserRound,
 } from 'lucide-react'
 
 type Stage = { id: string; label: string; status: string; detail: string; actor: string }
@@ -17,18 +17,22 @@ type RunWorkflowMapProps = {
   reviewers: Reviewer[]
   status: string
   ticketPublished: boolean
+  syntheticTest: boolean
+  publicationSimulated: boolean
   publishAvailable: boolean
 }
 
 const labels = {
   en: {
     title: 'Run path', subtitle: 'Observed stages and review gates for this ticket',
-    intake: 'Ticket received', triage: 'Normalize & triage', knowledge: 'Approved knowledge',
+    scrollHint: 'Follow the connected stages from ticket intake through approval and reply',
+    intake: 'Ticket received', normalize: 'Normalize ticket', triage: 'Triage & route', knowledge: 'Approved knowledge',
     investigation: 'Independent investigation', technical: 'Technical context', access: 'Access & privacy', impact: 'Customer impact',
     design: 'Architect → critic → revise', loop: 'Revise only below 9.0 · bounded by the run budget',
     drafting: 'Response draft', verifier: 'Independent verifier', reviews: 'Specialist review lanes',
     quality: 'Quality gate', human: 'Human decision', publish: 'Publish reply',
     separate: 'Separate, explicit action', awaiting: 'Awaiting review', approved: 'Approved', rejected: 'Rejected',
+    simulate: 'Simulate publication', simulationReady: 'Demo only · no ticket system write', simulated: 'Completed in demo · no ITSM write',
     sent: 'Published', notSent: 'Not sent', unavailable: 'ITSM publication unavailable', awaitingApproval: 'Waiting for approval',
     demo: 'Simulated run · no model calls', live: 'Live model run', notReached: 'Not reached',
     result: 'Run result', rounds: 'rounds', noRounds: 'No critic round recorded',
@@ -37,12 +41,14 @@ const labels = {
   },
   fr: {
     title: 'Parcours de l’exécution', subtitle: 'Étapes observées et contrôles de cette demande',
-    intake: 'Ticket reçu', triage: 'Normalisation et triage', knowledge: 'Documentation approuvée',
+    scrollHint: 'Suis les étapes du ticket jusqu’à sa validation et à la réponse',
+    intake: 'Ticket reçu', normalize: 'Normaliser le ticket', triage: 'Triage et routage', knowledge: 'Documentation approuvée',
     investigation: 'Analyses indépendantes', technical: 'Contexte technique', access: 'Accès et confidentialité', impact: 'Impact client',
     design: 'Architecte → critique → révision', loop: 'Révision si score < 9,0 · limitée par le budget',
     drafting: 'Brouillon de réponse', verifier: 'Vérificateur indépendant', reviews: 'Relectures spécialisées',
     quality: 'Seuil qualité', human: 'Décision humaine', publish: 'Publier la réponse',
     separate: 'Action séparée et explicite', awaiting: 'En attente de validation', approved: 'Approuvé', rejected: 'Refusé',
+    simulate: 'Simuler la publication', simulationReady: 'Démo uniquement · aucune écriture ITSM', simulated: 'Démo terminée · aucune écriture ITSM',
     sent: 'Publié', notSent: 'Non envoyé', unavailable: 'Publication ITSM indisponible', awaitingApproval: 'En attente de validation',
     demo: 'Exécution simulée · aucun appel modèle', live: 'Exécution avec modèle', notReached: 'Non atteint',
     result: 'Résultat', rounds: 'tours', noRounds: 'Aucun tour de critique enregistré',
@@ -78,6 +84,7 @@ function Connector() { return <span className="agent-map-connector" aria-hidden=
 export default function RunWorkflowMap(props: RunWorkflowMapProps) {
   const copy = labels[props.locale]
   const intake = stateOf(props.stages, ['intake'])
+  const normalization = stateOf(props.stages, ['normalization'])
   const knowledge = stateOf(props.stages, ['evidence'])
   const investigation = stateOf(props.stages, ['investigation-lanes'])
   const design = stateOf(props.stages, ['design', 'gate'])
@@ -85,9 +92,26 @@ export default function RunWorkflowMap(props: RunWorkflowMapProps) {
   const review = stateOf(props.stages, ['review', 'review-revision'])
   const gate = stateOf(props.stages, ['gate'])
   const human = props.status === 'awaiting_human' ? 'pending' : props.status === 'rejected' ? 'warning' : props.status === 'approved' ? 'complete' : 'unseen'
-  const publishState = props.ticketPublished ? 'complete' : props.status === 'approved' && props.publishAvailable ? 'pending' : 'unseen'
+  const publishState = props.ticketPublished || props.publicationSimulated
+    ? 'complete'
+    : props.status === 'approved' && (props.publishAvailable || props.syntheticTest) ? 'pending' : 'unseen'
+  const publishDetail = props.ticketPublished
+    ? copy.sent
+    : props.publicationSimulated
+      ? copy.simulated
+      : props.syntheticTest && props.status === 'approved'
+        ? copy.simulationReady
+        : props.status === 'approved' && props.publishAvailable
+          ? copy.separate
+          : props.status === 'approved'
+            ? copy.unavailable
+            : props.status === 'awaiting_human'
+              ? copy.awaitingApproval
+              : props.status === 'rejected'
+                ? copy.notSent
+                : copy.notReached
 
-  return <section className="agent-map" aria-labelledby="agent-map-title">
+  return <section className="agent-map" aria-labelledby="agent-map-title" aria-describedby="agent-map-scroll-hint" tabIndex={0}>
     <header className="agent-map-header">
       <div><h4 id="agent-map-title">{copy.title}</h4><p>{copy.subtitle}</p></div>
       <span className={`agent-map-run-mode ${props.stages.length > 0 && props.status ? '' : 'muted'}`}>
@@ -95,8 +119,12 @@ export default function RunWorkflowMap(props: RunWorkflowMapProps) {
       </span>
     </header>
 
+    <p className="agent-map-scroll-hint" id="agent-map-scroll-hint">{copy.scrollHint}</p>
+
     <div className="agent-map-topline">
       <Node icon={Inbox} title={copy.intake} detail={props.stages.find((stage) => stage.id === 'intake')?.detail ?? copy.notReached} state={intake} />
+      <Connector />
+      <Node icon={FileCheck2} title={copy.normalize} detail={props.stages.find((stage) => stage.id === 'normalization')?.detail ?? copy.notReached} state={normalization} />
       <Connector />
       <Node icon={Sparkles} title={copy.triage} detail={props.stages.find((stage) => stage.id === 'intake')?.actor ?? copy.notReached} state={intake} />
       <Connector />
@@ -144,7 +172,7 @@ export default function RunWorkflowMap(props: RunWorkflowMapProps) {
       <Connector />
       <Node icon={UserRound} title={copy.human} detail={props.status === 'awaiting_human' ? copy.awaiting : props.status === 'rejected' ? copy.rejected : props.status === 'approved' ? copy.approved : copy.notReached} state={human} score={props.status === 'awaiting_human' ? undefined : (props.status === 'approved' || props.status === 'rejected' ? (props.locale === 'fr' ? 'décision' : 'decision') : undefined)} />
       <Connector />
-      <Node icon={MessageSquareText} title={copy.publish} detail={props.ticketPublished ? copy.sent : props.status === 'awaiting_human' ? copy.awaitingApproval : props.status === 'rejected' ? copy.notSent : props.status === 'approved' && props.publishAvailable ? copy.separate : props.status === 'approved' ? copy.unavailable : copy.notReached} state={publishState} />
+      <Node icon={MessageSquareText} title={props.syntheticTest ? copy.simulate : copy.publish} detail={publishDetail} state={publishState} />
     </div>
   </section>
 }

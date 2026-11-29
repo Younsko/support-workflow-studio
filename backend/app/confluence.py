@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .secret_sources import read_secret_from_env
+
 
 class ConfluenceConfigurationError(ValueError):
     pass
@@ -69,8 +71,8 @@ class ConfluenceConfig:
             parsed.scheme != "https"
             or ip_host
             or (host != "atlassian.net" and not host.endswith(".atlassian.net"))
-            or parsed.username
-            or parsed.password
+            or parsed.username is not None
+            or parsed.password is not None
             or port not in (None, 443)
             or parsed.path not in ("", "/")
             or parsed.query
@@ -220,7 +222,8 @@ class ConfluenceAdapter:
                 space = page.get("space")
                 space_key = space.get("key") if isinstance(space, dict) else ""
                 if (
-                    not isinstance(title, str)
+                    str(page.get("id", "")) != content_id
+                    or not isinstance(title, str)
                     or content_type != "page"
                     or status != "current"
                     or not isinstance(body_html, str)
@@ -288,7 +291,7 @@ class ConfluenceAdapter:
 def configured_confluence() -> ConfluenceConfig | None:
     base_url = os.getenv("CONFLUENCE_BASE_URL", "").strip()
     email = os.getenv("CONFLUENCE_USER_EMAIL", "").strip()
-    api_token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+    api_token = read_secret_from_env("CONFLUENCE_API_TOKEN")
     raw_spaces = os.getenv("CONFLUENCE_SPACE_KEYS", "")
     if not any((base_url, email, api_token, raw_spaces)):
         return None

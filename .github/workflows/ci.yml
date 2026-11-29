@@ -51,6 +51,26 @@ jobs:
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+      - name: Verify runner proxy trust configuration
+        run: |
+          set -euo pipefail
+          read_forwarded_allow_ips() {
+            python -c 'import json, sys; print(json.load(sys.stdin)["services"]["support-workflow-studio"]["environment"]["FORWARDED_ALLOW_IPS"])'
+          }
+          default_ips="$(docker compose config --format json | read_forwarded_allow_ips)"
+          test "$default_ips" = "172.29.241.1,127.0.0.1,::1"
+          gateway_ips="$(SUPPORT_TRUSTED_LOCAL_CLIENT_IP=10.77.0.1 docker compose config --format json | read_forwarded_allow_ips)"
+          test "$gateway_ips" = "10.77.0.1,127.0.0.1,::1"
+          explicit_ips="$(SUPPORT_TRUSTED_PROXY_IPS=192.0.2.10,192.0.2.11 docker compose config --format json | read_forwarded_allow_ips)"
+          test "$explicit_ips" = "192.0.2.10,192.0.2.11"
+      - name: Verify optional PostgreSQL Compose overlay
+        env:
+          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: compose-validation-only-secret
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yaml -f compose.postgres.yaml config --quiet
+          docker compose -f compose.yaml -f compose.postgres.yaml config --format json \
+            | python -c 'import json, sys; config=json.load(sys.stdin); app=config["services"]["support-workflow-studio"]; db=config["services"]["support-workflow-postgres"]; assert not db.get("ports"), "Postgres must not publish a host port"; assert "@support-workflow-postgres:5432/" in app["environment"]["SUPPORT_WORKFLOW_DATABASE_URL"], "Runner DSN must use the private Compose service"; assert app["depends_on"]["support-workflow-postgres"]["condition"] == "service_healthy", "Runner must wait for Postgres health"'
       - name: Build and smoke-test the local container
         run: |
           cleanup() {
@@ -60,9 +80,12 @@ jobs:
           docker compose config --quiet
           docker compose up --build --detach
           python - <<'PY'
+          import json
+          import re
           import time
           import urllib.error
           import urllib.request
+          from html.parser import HTMLParser
 
           base = "http://127.0.0.1:8000"
           last_error = None
@@ -73,6 +96,27 @@ jobs:
                   with urllib.request.urlopen(base, timeout=2) as response:
                       page = response.read().decode("utf-8")
                       assert response.status == 200 and "Support Workflow Studio" in page
+                  class Assets(HTMLParser):
+                      def __init__(self):
+                          super().__init__()
+                          self.paths = []
+
+                      def handle_starttag(self, tag, attrs):
+                          values = dict(attrs)
+                          path = values.get("src") or values.get("href")
+                          if path and path.startswith("/assets/") and re.search(r"\.(js|css)$", path):
+                              self.paths.append(path)
+
+                  assets = Assets()
+                  assets.feed(page)
+                  assert any(path.endswith(".js") for path in assets.paths), "The app page must reference a JavaScript bundle"
+                  assert any(path.endswith(".css") for path in assets.paths), "The app page must reference a stylesheet"
+                  for path in set(assets.paths):
+                      with urllib.request.urlopen(f"{base}{path}", timeout=5) as response:
+                          assert response.status == 200 and response.read(1), f"Static asset did not load: {path}"
+                  with urllib.request.urlopen(f"{base}/api/cases", timeout=5) as response:
+                      cases = json.load(response)
+                  assert cases and all(case.get("id", "").startswith("SUP-") for case in cases), "The demo inbox must contain bundled synthetic tickets"
                   break
               except urllib.error.HTTPError as exc:
                   last_error = f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}"
@@ -82,6 +126,93 @@ jobs:
                   time.sleep(1)
           else:
               raise RuntimeError(f"Compose service did not become healthy: {last_error}")
+          PY
+      - name: Smoke-test PostgreSQL runner persistence in Compose
+        env:
+          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: compose-ci-validation-only-secret
+        run: |
+          set -euo pipefail
+          compose=(docker compose --project-name support-workflow-postgres-ci -f compose.yaml -f compose.postgres.yaml)
+          cleanup_postgres_runner() {
+            "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+          }
+          trap cleanup_postgres_runner EXIT
+          "${compose[@]}" up --build --detach
+          python - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "http://127.0.0.1:8000"
+          last_error = None
+          for _ in range(60):
+              try:
+                  with urllib.request.urlopen(f"{base}/health/ready", timeout=2) as response:
+                      assert response.status == 200
+                  break
+              except urllib.error.HTTPError as exc:
+                  last_error = f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}"
+                  time.sleep(1)
+              except (OSError, urllib.error.URLError) as exc:
+                  last_error = str(exc)
+                  time.sleep(1)
+          else:
+              raise RuntimeError(f"Postgres-backed runner did not become healthy: {last_error}")
+
+          definition = {
+              "id": "ci-postgres-restart",
+              "name": "Postgres restart persistence check",
+              "version": 1,
+              "status": "draft",
+              "trigger_node_id": "ticket",
+              "nodes": [{
+                  "id": "ticket",
+                  "type": "ticket.trigger",
+                  "name": "Ticket received",
+                  "config": {"connection_ref": "jsm-support"},
+              }],
+              "connections": [],
+          }
+          payload = json.dumps({"definition": definition}).encode()
+          request = urllib.request.Request(
+              f"{base}/api/v1/workflows",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=10) as response:
+              assert response.status == 201
+              assert json.load(response)["revision"] == 1
+          PY
+          "${compose[@]}" restart support-workflow-studio
+          python - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "http://127.0.0.1:8000"
+          last_error = None
+          for _ in range(60):
+              try:
+                  with urllib.request.urlopen(f"{base}/health/ready", timeout=2) as response:
+                      assert response.status == 200
+                  break
+              except urllib.error.HTTPError as exc:
+                  last_error = f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}"
+                  time.sleep(1)
+              except (OSError, urllib.error.URLError) as exc:
+                  last_error = str(exc)
+                  time.sleep(1)
+          else:
+              raise RuntimeError(f"Postgres-backed runner did not recover after restart: {last_error}")
+
+          with urllib.request.urlopen(f"{base}/api/v1/workflows/ci-postgres-restart", timeout=10) as response:
+              assert response.status == 200
+              bundle = json.load(response)
+          assert bundle["draft"]["revision"] == 1
+          assert bundle["draft"]["definition"]["name"] == "Postgres restart persistence check"
           PY
       - name: Build and smoke-test the metadata-only control plane
         run: |

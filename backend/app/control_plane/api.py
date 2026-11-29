@@ -1,7 +1,8 @@
 """Authenticated metadata-only control-plane API.
 
 Run this ASGI app separately from the ticket runner. It accepts identity and
-workspace metadata only; it is not yet the UI's auth server or a runner relay.
+workspace metadata only. Browser sign-in uses the configured OIDC provider;
+ticket content stays in the support runner and never passes through a relay here.
 """
 
 # FastAPI dependency calls in defaults are its standard injection syntax.
@@ -9,6 +10,7 @@ workspace metadata only; it is not yet the UI's auth server or a runner relay.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
@@ -17,7 +19,9 @@ import unicodedata
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
+import httpx
 from fastapi import (
     Depends,
     FastAPI,
@@ -27,23 +31,48 @@ from fastapi import (
     Request,
     Response,
 )
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .auth import OIDCConfig, Principal, current_principal
+from .auth import (
+    CONTROL_PLANE_SESSION_COOKIE,
+    AuthenticationError,
+    AuthenticationUnavailable,
+    OIDCConfig,
+    Principal,
+    current_principal,
+    require_same_origin,
+    verify_access_token,
+    verify_id_token,
+)
+from .invitation_delivery import (
+    InvitationDeliveryConfig,
+    InvitationDeliveryConfigurationError,
+    InvitationDeliveryError,
+    manual_invitation_delivery_allowed,
+    send_invitation,
+)
+from .runner_url import normalize_runner_application_url
 from .session_tokens import (
     SessionSigningConfig,
     SessionTokenConfigurationError,
     SessionTokenInvalid,
     issue_workspace_session,
     public_jwks,
+    verify_workspace_session_with_signing_config,
 )
 from .store import (
     InvitationInvalid,
     MembershipDenied,
     PostgresControlPlaneStore,
+    RateLimitExceeded,
     RunnerCredentialInvalid,
+    RunnerHandoffInvalid,
+    RunnerSessionGrant,
+    RunnerSessionHandoffGrant,
     WorkspaceConflict,
     WorkspaceNotFound,
 )
@@ -102,6 +131,14 @@ class InvitationRedeem(BaseModel):
     token: str = Field(min_length=32, max_length=128)
 
 
+class BrowserAuthorizationCode(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=8, max_length=4096, repr=False)
+    code_verifier: str = Field(pattern=r"^[A-Za-z0-9._~-]{43,128}$", repr=False)
+    nonce: str = Field(pattern=r"^[A-Za-z0-9_-]{32,128}$", repr=False)
+
+
 class MemberRoleChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -113,6 +150,7 @@ class RunnerEnrollmentCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=100)
     expires_in_days: int = Field(default=90, ge=1, le=90)
+    app_url: str | None = Field(default=None, max_length=2048)
 
     @field_validator("name")
     @classmethod
@@ -121,6 +159,239 @@ class RunnerEnrollmentCreate(BaseModel):
         if not value:
             raise ValueError("Runner name cannot be blank.")
         return value
+
+    @field_validator("app_url")
+    @classmethod
+    def validate_app_url(cls, value: str | None) -> str | None:
+        return normalize_runner_application_url(value)
+
+
+class RunnerApplicationUrlUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    app_url: str | None = Field(..., max_length=2048)
+
+    @field_validator("app_url")
+    @classmethod
+    def validate_app_url(cls, value: str | None) -> str | None:
+        return normalize_runner_application_url(value)
+
+
+class RunnerActionAuthorization(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal[
+        "read_support_data",
+        "edit_workflow",
+        "operate_ticket",
+        "approve_draft",
+        "manage_connections",
+        "publish_ticket_reply",
+    ]
+
+
+class RunnerSessionHandoffRedeem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    code: str = Field(min_length=32, max_length=128)
+    workspace_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    runner_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class RunnerRunEvent(BaseModel):
+    """Strict metadata-only support-run event accepted from an enrolled runner."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, protected_namespaces=())
+
+    sequence: int = Field(gt=0)
+    event_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    run_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    case_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    event_type: Literal[
+        "workflow.started", "draft.edited", "model.review_failed", "model.review_unknown",
+        "decision.approved", "decision.rejected", "publish.attempted", "publish.succeeded",
+        "publish.failed", "publish.unknown", "publish.simulated",
+    ]
+    occurred_at: str = Field(min_length=20, max_length=40)
+    from_status: Literal["awaiting_human", "approved", "edited", "rejected", "failed"] | None = None
+    to_status: Literal["awaiting_human", "approved", "edited", "rejected", "failed"] | None = None
+    decision_version: int | None = Field(default=None, ge=0)
+    score: float | None = Field(default=None, ge=0, le=10)
+    outcome: Literal["not_started", "published", "unknown", "failed", "simulated"] | None = None
+    model_calls_delta: int | None = Field(default=None, ge=0, le=40)
+    actor_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    actor_role: Role | None = None
+
+    @field_validator("occurred_at")
+    @classmethod
+    def require_timezone(cls, value: str) -> str:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("Runner event timestamps must be valid ISO 8601.") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("Runner event timestamps must include a timezone.")
+        return parsed.astimezone(UTC).isoformat()
+
+
+class RunnerRunEventBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    events: list[RunnerRunEvent] = Field(min_length=1, max_length=100)
+
+
+def _configured_browser_origins() -> list[str]:
+    origins: set[str] = set()
+    raw_origins = os.getenv("CONTROL_PLANE_ALLOWED_ORIGINS", "")
+    for raw in raw_origins.split(","):
+        value = raw.strip()
+        if not value:
+            continue
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError as exc:
+            raise RuntimeError(
+                "CONTROL_PLANE_ALLOWED_ORIGINS must contain clean exact HTTPS origins, or HTTP loopback origins for local development."
+            ) from exc
+        try:
+            loopback = bool(parsed.hostname) and (
+                ipaddress.ip_address(parsed.hostname).is_loopback
+                if parsed.hostname != "localhost"
+                else True
+            )
+        except ValueError:
+            loopback = False
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or (port is not None and not 1 <= port <= 65535)
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+            or (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback))
+        ):
+            raise RuntimeError(
+                "CONTROL_PLANE_ALLOWED_ORIGINS must contain exact HTTPS origins, or HTTP loopback origins for local development."
+            )
+        origins.add(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+    return sorted(origins)
+
+
+def _canonical_origin(value: str) -> str | None:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.casefold()
+    hostname = parsed.hostname
+    try:
+        loopback = bool(hostname) and (
+            ipaddress.ip_address(hostname).is_loopback if hostname != "localhost" else True
+        )
+    except ValueError:
+        loopback = False
+    if (
+        scheme not in {"http", "https"}
+        or not hostname
+        or (scheme != "https" and not (scheme == "http" and loopback))
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    host = hostname.casefold()
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    return f"{scheme}://{host}" if port is None or default_port else f"{scheme}://{host}:{port}"
+
+
+def _configured_oidc_browser_client() -> tuple[str, str] | None:
+    client_id = os.getenv("CONTROL_PLANE_OIDC_CLIENT_ID", "").strip()
+    redirect_uri = os.getenv("CONTROL_PLANE_OIDC_REDIRECT_URI", "").strip()
+    if not client_id or len(client_id) > 256 or not redirect_uri or len(redirect_uri) > 2048:
+        return None
+    try:
+        parsed = urlsplit(redirect_uri)
+        port = parsed.port
+    except ValueError as exc:
+        raise RuntimeError("The control-plane OIDC redirect URI is invalid.") from exc
+    origin = _canonical_origin(redirect_uri)
+    configured_origins = {
+        canonical
+        for value in _configured_browser_origins()
+        if (canonical := _canonical_origin(value)) is not None
+    }
+    if (
+        origin is None
+        or origin not in configured_origins
+        or not parsed.path.startswith("/")
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise RuntimeError(
+            "CONTROL_PLANE_OIDC_REDIRECT_URI must be a clean callback URL on an allowed browser origin."
+        )
+    return client_id, redirect_uri
+
+
+def _oidc_discovery_url(issuer: str) -> str:
+    parsed = urlsplit(issuer)
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}/.well-known/openid-configuration"
+
+
+def _clean_oidc_endpoint(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return value
+
+
+def _oidc_discovery_url(issuer: str) -> str:
+    parsed = urlsplit(issuer)
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}/.well-known/openid-configuration"
+
+
+def _clean_oidc_endpoint(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return value
 
 
 def _slug_from_name(name: str) -> str:
@@ -145,6 +416,12 @@ def get_control_plane_store(request: Request) -> PostgresControlPlaneStore:
         raise HTTPException(
             status_code=503, detail="Control-plane storage is not configured."
         )
+    audit_hash_secret = os.getenv("CONTROL_PLANE_AUDIT_HASH_KEY", "")
+    if len(audit_hash_secret.encode("utf-8")) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="Control-plane audit pseudonymization is not configured.",
+        )
     runner_dsn = os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip()
     if runner_dsn:
         try:
@@ -164,7 +441,9 @@ def get_control_plane_store(request: Request) -> PostgresControlPlaneStore:
         store = request.app.state.control_plane_store
         if store is None:
             try:
-                store = PostgresControlPlaneStore(dsn)
+                store = PostgresControlPlaneStore(
+                    dsn, audit_hash_key=audit_hash_secret.encode("utf-8")
+                )
             except (RuntimeError, ValueError) as exc:
                 raise HTTPException(
                     status_code=503, detail="Control-plane storage is unavailable."
@@ -185,6 +464,26 @@ def create_control_plane_app(
     )
     app.state.control_plane_store = store
     app.state.store_lock = threading.Lock()
+    browser_origins = _configured_browser_origins()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=browser_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Runner-Token"],
+        expose_headers=["Retry-After"],
+    )
+
+    @app.exception_handler(RequestValidationError)
+    async def safe_validation_error(
+        _: Request, __: RequestValidationError
+    ) -> JSONResponse:
+        # FastAPI's default payload echoes rejected ``input`` values. Control-plane
+        # bodies and headers can contain invitation or runner credentials.
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Request validation failed."},
+        )
 
     @app.exception_handler(WorkspaceNotFound)
     async def workspace_missing(_: Request, __: WorkspaceNotFound) -> Response:
@@ -197,6 +496,15 @@ def create_control_plane_app(
     @app.exception_handler(WorkspaceConflict)
     async def workspace_conflict(_: Request, exc: WorkspaceConflict) -> Response:
         return Response(content=str(exc), status_code=409, media_type="text/plain")
+
+    @app.exception_handler(RateLimitExceeded)
+    async def rate_limited(_: Request, exc: RateLimitExceeded) -> Response:
+        return Response(
+            content=str(exc),
+            status_code=429,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+            media_type="text/plain",
+        )
 
     @app.exception_handler(InvitationInvalid)
     async def invitation_invalid(_: Request, exc: InvitationInvalid) -> Response:
@@ -223,7 +531,7 @@ def create_control_plane_app(
     @app.get("/health/ready")
     def ready(
         control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         control_store.check_ready()
         return {"status": "ready"}
 
@@ -231,27 +539,163 @@ def create_control_plane_app(
     def public_auth_config() -> dict[str, object]:
         try:
             oidc = OIDCConfig.from_env()
+            browser_client = _configured_oidc_browser_client()
         except RuntimeError:
             return {
                 "configured": False,
                 "issuer": None,
                 "audience": None,
                 "client_id": None,
+                "redirect_uri": None,
             }
-        client_id = os.getenv("CONTROL_PLANE_OIDC_CLIENT_ID", "").strip()
-        if not client_id or len(client_id) > 256:
+        if browser_client is None:
             return {
                 "configured": False,
                 "issuer": oidc.issuer,
                 "audience": oidc.audience,
                 "client_id": None,
+                "redirect_uri": None,
             }
+        client_id, redirect_uri = browser_client
         return {
             "configured": True,
             "issuer": oidc.issuer,
             "audience": oidc.audience,
             "client_id": client_id,
+            "redirect_uri": redirect_uri,
         }
+
+    @app.get("/api/v1/auth/session")
+    def browser_session(
+        response: Response,
+        principal: Principal = Depends(current_principal),
+    ) -> dict[str, object]:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {"authenticated": True, "subject": principal.subject, "email": principal.email}
+
+    @app.post("/api/v1/auth/callback")
+    async def complete_browser_login(
+        body: BrowserAuthorizationCode,
+        request: Request,
+        response: Response,
+    ) -> dict[str, bool]:
+        require_same_origin(request)
+        try:
+            oidc = OIDCConfig.from_env()
+            browser_client = _configured_oidc_browser_client()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Identity login is not configured.") from exc
+        if browser_client is None:
+            raise HTTPException(status_code=503, detail="Identity login is not configured.")
+        client_id, redirect_uri = browser_client
+        request_origin = _canonical_origin(request.headers.get("origin", ""))
+        redirect_origin = _canonical_origin(redirect_uri)
+        if request_origin is None or request_origin != redirect_origin:
+            raise HTTPException(status_code=403, detail="The callback origin is not allowed.")
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(8.0, connect=3.0),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                discovery_response = await client.get(_oidc_discovery_url(oidc.issuer))
+                if not discovery_response.is_success:
+                    raise AuthenticationUnavailable(
+                        "The identity provider configuration is unavailable."
+                    )
+                discovery = discovery_response.json()
+                if (
+                    not isinstance(discovery, dict)
+                    or discovery.get("issuer") != oidc.issuer
+                    or discovery.get("jwks_uri") != oidc.jwks_uri
+                ):
+                    raise AuthenticationUnavailable(
+                        "The identity provider configuration is invalid."
+                    )
+                token_endpoint = _clean_oidc_endpoint(discovery.get("token_endpoint"))
+                if token_endpoint is None:
+                    raise AuthenticationUnavailable(
+                        "The identity provider token endpoint is invalid."
+                    )
+                form = {
+                    "grant_type": "authorization_code",
+                    "code": body.code,
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": body.code_verifier,
+                }
+                if oidc.audience:
+                    form["audience"] = oidc.audience
+                    form["resource"] = oidc.audience
+                token_response = await client.post(
+                    token_endpoint,
+                    data=form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                if not token_response.is_success:
+                    raise AuthenticationError("The authorization code was rejected.")
+                tokens = token_response.json()
+                if not isinstance(tokens, dict):
+                    raise AuthenticationError("The token response is invalid.")
+                access_token = tokens.get("access_token")
+                id_token = tokens.get("id_token")
+                if (
+                    not isinstance(access_token, str)
+                    or not isinstance(id_token, str)
+                    or len(access_token) > 16_384
+                    or len(id_token) > 16_384
+                ):
+                    raise AuthenticationError("The token response is invalid.")
+            principal = verify_access_token(access_token, oidc)
+            id_subject, id_expires_at = verify_id_token(
+                id_token,
+                oidc,
+                client_id=client_id,
+                expected_nonce=body.nonce,
+            )
+            if id_subject != principal.subject:
+                raise AuthenticationError("The ID and access tokens identify different users.")
+        except AuthenticationUnavailable as exc:
+            raise HTTPException(status_code=503, detail="The identity provider is temporarily unavailable.") from exc
+        except AuthenticationError as exc:
+            raise HTTPException(status_code=401, detail="The authorization response is invalid.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=503, detail="The identity provider is temporarily unavailable.") from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=503, detail="The identity provider response is invalid.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Identity validation is not configured.") from exc
+        max_age = min(principal.expires_at or 0, id_expires_at) - int(datetime.now(UTC).timestamp())
+        if max_age <= 30:
+            raise HTTPException(status_code=401, detail="The identity session is expired.")
+        response.set_cookie(
+            key=CONTROL_PLANE_SESSION_COOKIE,
+            value=access_token,
+            max_age=max_age,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="strict",
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {"authenticated": True}
+
+    @app.post("/api/v1/auth/logout")
+    def clear_browser_session(request: Request, response: Response) -> Response:
+        require_same_origin(request)
+        response.delete_cookie(
+            key=CONTROL_PLANE_SESSION_COOKIE,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="strict",
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        response.status_code = 204
+        return response
 
     @app.get("/.well-known/runner-session-jwks.json")
     def runner_session_jwks(response: Response) -> dict[str, object]:
@@ -346,6 +790,20 @@ def create_control_plane_app(
         response.headers["Pragma"] = "no-cache"
         now = datetime.now(UTC)
         token = secrets.token_urlsafe(32)
+        try:
+            delivery_config = InvitationDeliveryConfig.from_env()
+        except InvitationDeliveryConfigurationError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Invitation email is partially configured; contact the service administrator.",
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            ) from exc
+        if delivery_config is None and not manual_invitation_delivery_allowed():
+            raise HTTPException(
+                status_code=503,
+                detail="Invitation email delivery is not configured. Manual token delivery is disabled outside explicitly configured development mode.",
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
         invitation = control_store.create_invitation(
             workspace_id,
             principal,
@@ -355,7 +813,28 @@ def create_control_plane_app(
             expires_at=now + timedelta(hours=body.expires_in_hours),
             now=now,
         )
-        return {**invitation, "token": token}
+        if delivery_config is None:
+            return {**invitation, "delivery_status": "manual", "token": token}
+        workspace = control_store.get_workspace(workspace_id, principal.subject)
+        try:
+            send_invitation(
+                delivery_config,
+                recipient=body.email,
+                workspace_name=str((workspace or {}).get("name", "your support workspace")),
+                invitation_id=str(invitation["id"]),
+                token=token,
+                expires_at=str(invitation["expires_at"]),
+            )
+        except InvitationDeliveryError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "The invitation record was created, but email delivery was not confirmed. "
+                    "Revoke it or create a replacement before trying again."
+                ),
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            ) from exc
+        return {**invitation, "delivery_status": "sent"}
 
     @app.get("/api/v1/workspaces/{workspace_id}/invitations")
     def list_invitations(
@@ -414,6 +893,25 @@ def create_control_plane_app(
             name=body.name,
             token=token,
             expires_at=datetime.now(UTC) + timedelta(days=body.expires_in_days),
+            app_url=body.app_url,
+        )
+        return {**runner, "token": token}
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/runners/{runner_id}/credential/rotate"
+    )
+    def rotate_runner_credential(
+        workspace_id: str,
+        runner_id: str,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        token = secrets.token_urlsafe(32)
+        runner = control_store.rotate_runner_credential(
+            workspace_id, runner_id, principal, token=token
         )
         return {**runner, "token": token}
 
@@ -425,7 +923,7 @@ def create_control_plane_app(
         principal: Principal = Depends(current_principal),
         control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
     ) -> dict[str, object]:
-        role = control_store.authorize_runner_session(
+        grant: RunnerSessionGrant = control_store.authorize_runner_session(
             workspace_id, runner_id, principal.subject
         )
         try:
@@ -434,7 +932,8 @@ def create_control_plane_app(
                 principal,
                 workspace_id=workspace_id,
                 runner_id=runner_id,
-                role=role,
+                role=grant.role,
+                membership_generation=grant.membership_generation,
                 config=config,
             )
         except SessionTokenInvalid as exc:
@@ -449,6 +948,116 @@ def create_control_plane_app(
             "runner_id": runner_id,
         }
 
+    @app.post("/api/v1/workspaces/{workspace_id}/runners/{runner_id}/handoff")
+    def create_runner_session_handoff(
+        workspace_id: str,
+        runner_id: str,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        try:
+            SessionSigningConfig.from_env()
+        except SessionTokenConfigurationError as exc:
+            raise HTTPException(status_code=503, detail="Workspace session issuance is unavailable.") from exc
+        code = secrets.token_urlsafe(32)
+        try:
+            expires_at = control_store.create_runner_session_handoff(
+                workspace_id,
+                runner_id,
+                principal,
+                code=code,
+                ttl=timedelta(seconds=60),
+            )
+        except RunnerHandoffInvalid as exc:
+            raise HTTPException(status_code=401, detail="The identity session is invalid.") from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {
+            "handoff_code": code,
+            "expires_at": int(expires_at.timestamp()),
+            "workspace_id": workspace_id,
+            "runner_id": runner_id,
+        }
+
+    @app.post("/api/v1/runner/session/redeem")
+    def redeem_runner_session_handoff(
+        body: RunnerSessionHandoffRedeem,
+        response: Response,
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        try:
+            config = SessionSigningConfig.from_env()
+            grant: RunnerSessionHandoffGrant = control_store.redeem_runner_session_handoff(
+                body.code,
+                workspace_id=body.workspace_id,
+                runner_id=body.runner_id,
+            )
+            principal = Principal(
+                subject=grant.subject,
+                email=grant.email,
+                expires_at=int(grant.identity_expires_at.timestamp()),
+            )
+            token, expires_at = issue_workspace_session(
+                principal,
+                workspace_id=grant.workspace_id,
+                runner_id=grant.runner_id,
+                role=grant.role,
+                membership_generation=grant.membership_generation,
+                config=config,
+            )
+        except RunnerHandoffInvalid as exc:
+            raise HTTPException(status_code=401, detail="The runner handoff is invalid or expired.") from exc
+        except SessionTokenInvalid as exc:
+            raise HTTPException(status_code=401, detail="The runner handoff is invalid or expired.") from exc
+        except SessionTokenConfigurationError as exc:
+            raise HTTPException(status_code=503, detail="Workspace session issuance is unavailable.") from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_at": expires_at,
+            "workspace_id": grant.workspace_id,
+            "runner_id": grant.runner_id,
+        }
+
+    @app.post("/api/v1/runner/session/authorize-action")
+    def authorize_runner_action(
+        body: RunnerActionAuthorization,
+        response: Response,
+        authorization: str | None = Header(default=None),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        scheme, separator, token = (authorization or "").partition(" ")
+        if scheme.casefold() != "bearer" or not separator or not token.strip():
+            raise HTTPException(status_code=401, detail="A workspace runner session is required.")
+        try:
+            signing = SessionSigningConfig.from_env()
+            claims = verify_workspace_session_with_signing_config(
+                token.strip(),
+                config=signing,
+            )
+        except SessionTokenInvalid as exc:
+            raise HTTPException(status_code=401, detail="The workspace runner session is invalid.") from exc
+        except SessionTokenConfigurationError as exc:
+            raise HTTPException(status_code=503, detail="Workspace session validation is unavailable.") from exc
+        try:
+            role = control_store.authorize_runner_action(
+                claims["workspace_id"],
+                claims["runner_id"],
+                claims["sub"],
+                body.action,
+                membership_generation=claims["membership_generation"],
+            )
+        except MembershipDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except WorkspaceNotFound as exc:
+            raise HTTPException(status_code=403, detail="Current workspace membership or runner access is inactive.") from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {"authorized": True, "role": role}
+
     @app.get("/api/v1/workspaces/{workspace_id}/runners")
     def list_runners(
         workspace_id: str,
@@ -456,6 +1065,22 @@ def create_control_plane_app(
         control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
     ) -> list[dict[str, object]]:
         return control_store.list_runners(workspace_id, principal.subject)
+
+    @app.patch("/api/v1/workspaces/{workspace_id}/runners/{runner_id}/app-url")
+    def update_runner_application_url(
+        workspace_id: str,
+        runner_id: str,
+        body: RunnerApplicationUrlUpdate,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        runner = control_store.set_runner_app_url(
+            workspace_id, runner_id, principal, body.app_url
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return runner
 
     @app.delete(
         "/api/v1/workspaces/{workspace_id}/runners/{runner_id}", status_code=204
@@ -480,6 +1105,24 @@ def create_control_plane_app(
     ) -> dict[str, object]:
         response.headers["Cache-Control"] = "no-store"
         return control_store.record_runner_heartbeat(runner_id, runner_token)
+
+    @app.post("/api/v1/runners/{runner_id}/events")
+    def ingest_runner_events(
+        runner_id: str,
+        body: RunnerRunEventBatch,
+        response: Response,
+        runner_token: str = Header(
+            alias="X-Runner-Token", min_length=32, max_length=128
+        ),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, list[str]]:
+        response.headers["Cache-Control"] = "no-store"
+        accepted_ids = control_store.record_runner_events(
+            runner_id,
+            runner_token,
+            [event.model_dump(mode="json", exclude_none=True) for event in body.events],
+        )
+        return {"accepted_event_ids": accepted_ids}
 
     static_dir = Path(__file__).resolve().parents[1] / "static"
 

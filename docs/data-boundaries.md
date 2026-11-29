@@ -12,7 +12,11 @@ The operator selects either a local knowledge directory with an explicit allowli
 
 Confluence credentials stay in the local ignored `.env` file in this prototype; in the Compose preview, Setup writes them to `settings.env` inside its named local Docker volume. This does not provide hosted runner secret delivery, tenant isolation, or encrypted browser-to-runner handling. For confidential cases, use a separate local copy, review the selected spaces and provider data handling, minimize the request text, and obtain the necessary authorization before connecting ticket sources.
 
+All `/api/` responses, including ticket and run payloads, use `Cache-Control: no-store` to prevent ordinary browser and intermediary caches from retaining them. This does not protect application logs, server storage, browser memory, screenshots, or configured external providers; keep HTTPS and the documented access controls in place.
+
 `PRIVATE_LOCAL_MODE=true` requires local Ollama inference and blocks Jira reads and writes. It also rejects `SUPPORT_WORKFLOW_DATABASE_URL`, because this prototype cannot verify that a Postgres host is local; use its default SQLite store in this mode. It is a prototype guard, not an access-control system. The default public demo uses synthetic data and makes no model calls.
+
+When an operator configures the runner with a control-plane enrollment credential, the runner sends timestamp-only heartbeats and can synchronize allowlisted lifecycle audit metadata through a durable outbox. This metadata includes run and case IDs, event types, timestamps, status transitions, decision versions, scores, and optional pseudonymous actor IDs. It excludes ticket text, drafts, evidence, API keys, runner tokens, and lease tokens. The destination is the configured workspace control plane; do not treat case IDs or status metadata as anonymous. The audit mirror is not end-to-end encrypted or tamper-evident.
 
 ## Release check
 

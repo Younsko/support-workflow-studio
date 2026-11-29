@@ -1,0 +1,28 @@
+services:
+  support-workflow-studio:
+    depends_on:
+      support-workflow-postgres:
+        condition: service_healthy
+    environment:
+      SUPPORT_WORKFLOW_DATABASE_URL: postgresql://${SUPPORT_WORKFLOW_POSTGRES_USER:-support_workflow}:${SUPPORT_WORKFLOW_POSTGRES_PASSWORD:?Set SUPPORT_WORKFLOW_POSTGRES_PASSWORD in the ignored .env file}@support-workflow-postgres:5432/${SUPPORT_WORKFLOW_POSTGRES_DB:-support_workflow}
+
+  support-workflow-postgres:
+    image: postgres:17.12-alpine3.24
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SUPPORT_WORKFLOW_POSTGRES_DB:-support_workflow}
+      POSTGRES_USER: ${SUPPORT_WORKFLOW_POSTGRES_USER:-support_workflow}
+      POSTGRES_PASSWORD: ${SUPPORT_WORKFLOW_POSTGRES_PASSWORD:?Set SUPPORT_WORKFLOW_POSTGRES_PASSWORD in the ignored .env file}
+    volumes:
+      - workflow-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  workflow-postgres:

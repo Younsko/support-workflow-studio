@@ -33,6 +33,7 @@
 .sws-publish-button:hover { background: #20543e; }
 .sws-save-message { margin: -8px 30px 12px; color: #5c7366; font-size: 10px; }
 .sws-save-message.error { color: #a84f4f; }
+.sws-editor-loading { margin: -8px 30px 12px; color: #63786b; font-size: 10px; }
 .sws-draft-pill.error { color: #a84f4f; }
 .sws-heading { display: flex; align-items: end; justify-content: space-between; gap: 20px; padding: 23px 30px 18px; }
 .sws-eyebrow { color: #75927c; font-size: 9px; font-weight: 750; letter-spacing: 1.3px; margin: 0 0 6px; }
@@ -40,15 +41,21 @@
 .sws-heading p:last-child { color: var(--sws-muted); font-size: 11px; margin: 0; }
 .sws-tabs { gap: 4px; border: 1px solid #e5e9e5; border-radius: 8px; padding: 3px; background: #edf1ee; }
 .sws-heading-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.sws-return-setup { display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; color: #54735d; padding: 2px 0; font-size: 10px; font-weight: 650; }
+.sws-return-setup:hover { color: #234c37; text-decoration: underline; text-underline-offset: 3px; }
 .sws-connection-status { display: flex; align-items: center; justify-content: flex-end; gap: 10px; color: #828d86; font-size: 9px; }
 .sws-connection-status span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .sws-connection-status i { width: 6px; height: 6px; border-radius: 50%; background: #bd8c51; }
 .sws-connection-status .ready i { background: #5b8c66; }
 .sws-connection-status button { border: 0; background: transparent; color: #54735d; cursor: pointer; font: inherit; font-weight: 700; padding: 0; }
+.sws-sample-hint { max-width: 340px; margin: 0; color: #62776c; font-size: 10px; line-height: 1.45; text-align: right; }
+.sws-execution-disclosure { display: flex; align-items: flex-start; gap: 8px; margin: 0 20px 14px; border: 1px solid #e1e9e3; border-left: 3px solid #71947f; border-radius: 7px; background: #f8fbf9; color: #5f7267; padding: 9px 12px; font-size: 10px; line-height: 1.45; }
+.sws-execution-disclosure svg { flex: 0 0 auto; margin-top: 1px; color: #557c65; }
 .sws-tabs button { min-height: 30px; display: inline-flex; align-items: center; gap: 7px; border: 0; border-radius: 6px; background: transparent; color: #7e8b84; padding: 0 10px; font-size: 10px; }
 .sws-tabs button.active { color: #254737; background: #fff; box-shadow: 0 1px 3px #132b1e12; font-weight: 650; }
 .sws-tabs button:disabled { opacity: .5; }
 .sws-editor-shell { display: grid; grid-template-columns: 226px minmax(390px, 1fr) 265px; min-height: min(650px, calc(100vh - 180px)); margin: 0 20px 20px; border: 1px solid #e3e8e4; border-radius: 11px; background: #fff; overflow: hidden; box-shadow: 0 12px 36px #1937290b; }
+.sws-editor-shell { min-inline-size: 0; padding: 0; }
 .sws-palette, .sws-inspector { background: #fff; min-width: 0; }
 .sws-palette { border-right: 1px solid var(--sws-line); padding: 16px 12px; display: flex; flex-direction: column; }
 .sws-side-heading { justify-content: space-between; gap: 8px; padding: 0 2px 13px; }
@@ -88,7 +95,21 @@
 .sws-canvas { min-height: 100%; width: max-content; min-width: 100%; padding: 44px 38px 78px; transform-origin: left top; transition: transform .18s ease; }
 .sws-flow-track { min-height: 260px; display: flex; align-items: center; gap: 0; width: max-content; }
 .sws-flow-item { display: flex; align-items: center; }
+.sws-tier-branch { width: 370px; display: grid; gap: 9px; padding: 12px; border: 1px solid #cddbd1; border-radius: 12px; background: #f8fbf8; box-shadow: 0 3px 10px #193b2708; }
+.sws-tier-branch > header { display: flex; align-items: center; gap: 7px; color: #53745f; font-size: 9px; letter-spacing: .02em; }
+.sws-tier-branch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.sws-tier-lane { position: relative; min-width: 0; padding: 13px 5px 5px; border: 1px solid #e3eae4; border-radius: 9px; background: #fff; }
+.sws-tier-lane.selected { border-color: #8bb49a; background: #f4faf5; }
+.sws-tier-lane-label { position: absolute; top: 4px; right: 7px; color: #53745f; font-size: 8px; font-weight: 750; letter-spacing: .04em; }
+.sws-route-node { width: 100%; min-height: 75px; padding: 8px; box-shadow: none; }
+.sws-route-node .sws-node-content b { font-size: 9px; }
+.sws-route-node .sws-node-content span { font-size: 7px; }
+.sws-tier-branch > footer { padding-top: 2px; color: #77877c; font-size: 8px; text-align: center; }
+.sws-flow-item.dragging { opacity: .42; }
+.sws-flow-item.drop-target .sws-node { outline: 2px solid #397956; outline-offset: 3px; }
 .sws-node { position: relative; width: 174px; min-height: 89px; gap: 9px; padding: 12px 11px; border: 1px solid #dfe7e1; border-radius: 9px; background: #fff; color: #294438; text-align: left; box-shadow: 0 2px 7px #193b2709; transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
+.sws-node[draggable="true"] { cursor: grab; }
+.sws-node[draggable="true"]:active { cursor: grabbing; }
 .sws-node:hover { transform: translateY(-2px); border-color: #abc5b5; box-shadow: 0 7px 17px #193b2714; }
 .sws-node.selected { border-color: #5d9679; box-shadow: 0 0 0 2px #5d967928, 0 7px 17px #193b2712; }
 .sws-node-icon { width: 30px; height: 30px; display: grid; flex: 0 0 30px; place-items: center; border-radius: 8px; }
@@ -98,6 +119,11 @@
 .sws-node-content span { color: #86938c; font-size: 8px; line-height: 1.4; }
 .sws-grip { position: absolute; top: 8px; right: 5px; color: #b9c4bd; opacity: .7; }
 .sws-node-lock { position: absolute; right: 7px; bottom: 7px; display: grid; place-items: center; color: #7e9587; }
+.sws-route-settings { display: grid; gap: 8px; margin: 2px 0 12px; padding: 11px; border: 1px solid #dfe8e0; border-radius: 9px; background: #f8fbf8; }
+.sws-route-settings p { margin: 0; color: #73847a; font-size: 10px; line-height: 1.5; }
+.sws-route-settings button { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; border: 1px solid #c9dbce; border-radius: 7px; background: #fff; color: #426d52; font-size: 10px; font-weight: 650; }
+.sws-route-settings button:hover:not(:disabled) { border-color: #79a489; background: #f2f8f3; }
+.sws-route-settings button:disabled { opacity: .55; }
 .sws-connector { position: relative; width: 43px; height: 1px; display: flex; align-items: center; justify-content: flex-end; color: #90a79a; }
 .sws-connector span { position: absolute; left: 0; right: 7px; height: 1px; background: #b9c9bf; }
 .sws-connector svg { z-index: 1; background: var(--sws-canvas); }
@@ -120,6 +146,7 @@
 .sws-inspector-type b { color: #344b3d; font-size: 10px; }
 .sws-inspector-type small { color: #a2aca5; font: 8px/1.5 ui-monospace, monospace; }
 .sws-inspector-body > label { display: grid; gap: 5px; color: #77867d; font-size: 9px; font-weight: 650; }
+.sws-field-help { margin-top: -9px; color: #849189; font-size: 9px; line-height: 1.45; }
 .sws-inspector-body input, .sws-inspector-body select, .sws-inspector-body textarea { width: 100%; border: 1px solid #e3e9e5; border-radius: 6px; background: #fff; color: #31483b; padding: 8px; font-size: 10px; font-weight: 400; resize: vertical; }
 .sws-inspector-body input:focus, .sws-inspector-body select:focus, .sws-inspector-body textarea:focus { border-color: #80aa91; outline: 2px solid #80aa9129; }
 .sws-inspector-body select { color: #7d8b83; }
@@ -150,6 +177,8 @@
 .sws-validation-toast.valid .sws-validation-icon { color: #397956; }
 .sws-validation-toast.invalid { border-color: #efdedb; }
 .sws-validation-toast.invalid .sws-validation-icon { color: #b35b51; }
+.sws-validation-toast.error { border-color: #efdedb; }
+.sws-validation-toast.error .sws-validation-icon { color: #b35b51; }
 .sws-validation-toast b { display: block; font-size: 11px; }
 .sws-validation-toast p { color: #72837a; margin: 3px 0 0; font-size: 9px; }
 .sws-validation-toast ul { color: #9c5952; margin: 5px 0 0; padding-left: 15px; font-size: 9px; }
@@ -200,6 +229,8 @@
   .sws-tabs { max-width: 100%; flex-wrap: wrap; }
   .sws-tabs button { flex: 1 1 auto; justify-content: center; }
   .sws-connection-status { justify-content: flex-start; flex-wrap: wrap; row-gap: 7px; }
+  .sws-sample-hint { text-align: left; }
+  .sws-execution-disclosure { margin: 0 12px 12px; }
   .sws-editor-shell { grid-template-columns: 1fr; margin: 0 8px 12px; }
   .sws-palette { border-right: 0; border-bottom: 1px solid var(--sws-line); }
   .sws-library-list { grid-template-columns: repeat(2, minmax(0,1fr)); }

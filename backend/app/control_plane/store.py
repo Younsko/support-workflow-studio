@@ -8,19 +8,68 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import uuid4
 
 from .auth import Principal
+from .runner_url import normalize_runner_application_url
 
 WorkspaceRole = Literal["Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"]
 WORKSPACE_ROLES = frozenset(
     {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}
 )
 _SAFE_WORKSPACE_ID = re.compile(r"^[a-f0-9]{32}$")
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 14
+_SCHEMA_MIGRATION_LOCK_KEY = 0x53575343504D4554
+_ADMIN_RATE_WINDOW = timedelta(hours=1)
+_INVITATION_RATE_LIMIT = 10
+_RUNNER_ENROLLMENT_RATE_LIMIT = 5
+_RUNNER_CREDENTIAL_ROTATION_RATE_LIMIT = 5
+_RUNNER_CREDENTIAL_OVERLAP = timedelta(minutes=15)
+_WORKSPACE_CREATE_RATE_WINDOW = timedelta(days=1)
+_WORKSPACE_CREATE_RATE_LIMIT = 5
+_RUNNER_EVENT_RATE_WINDOW = timedelta(hours=1)
+_RUNNER_EVENT_RATE_LIMIT = 1000
+_RUNNER_ACTION_ROLES = {
+    "read_support_data": frozenset(WORKSPACE_ROLES),
+    "edit_workflow": frozenset({"Owner", "Admin", "Builder"}),
+    "operate_ticket": frozenset({"Owner", "Admin", "Builder", "Operator"}),
+    "approve_draft": frozenset({"Owner", "Admin", "Approver"}),
+    "manage_connections": frozenset({"Owner", "Admin"}),
+    "manage_retention_policy": frozenset({"Owner", "Admin"}),
+    "publish_ticket_reply": frozenset({"Owner", "Admin", "Approver"}),
+}
+
+
+def _runner_credential_matches(
+    runner: Mapping[str, object], supplied_hash: str, *, now: datetime
+) -> bool:
+    """Accept the current credential, or its still-live rotation predecessor."""
+    if runner.get("revoked_at") is not None:
+        return False
+    expires_at = runner.get("expires_at")
+    if not isinstance(expires_at, datetime) or expires_at <= now:
+        return False
+
+    current_hash = runner.get("token_hash")
+    if isinstance(current_hash, str) and hmac.compare_digest(
+        current_hash, supplied_hash
+    ):
+        return True
+
+    previous_hash = runner.get("previous_token_hash")
+    previous_expires_at = runner.get("previous_token_expires_at")
+    return (
+        isinstance(previous_hash, str)
+        and isinstance(previous_expires_at, datetime)
+        and previous_expires_at > now
+        and hmac.compare_digest(previous_hash, supplied_hash)
+    )
 
 
 class WorkspaceNotFound(LookupError):
@@ -43,14 +92,53 @@ class RunnerCredentialInvalid(PermissionError):
     pass
 
 
+class RunnerHandoffInvalid(PermissionError):
+    pass
+
+
+class RateLimitExceeded(RuntimeError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        self.retry_after_seconds = max(1, retry_after_seconds)
+        super().__init__("This workspace action is temporarily rate limited.")
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerSessionGrant:
+    role: WorkspaceRole
+    membership_generation: str
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerSessionHandoffGrant:
+    workspace_id: str
+    runner_id: str
+    subject: str
+    email: str
+    role: WorkspaceRole
+    membership_generation: str
+    identity_expires_at: datetime
+
+
 class PostgresControlPlaneStore:
     """Tenant-aware metadata store; never point this at the runner database."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, *, audit_hash_key: bytes) -> None:
         if not dsn or not dsn.strip():
             raise ValueError("A dedicated control-plane Postgres URL is required.")
+        if len(audit_hash_key) < 32:
+            raise ValueError("The control-plane audit hash key must contain at least 32 bytes.")
         self.dsn = dsn.strip()
+        self.audit_hash_key = audit_hash_key
         self._initialize_schema()
+
+    def audit_subject_reference(self, subject: str) -> str:
+        """Return a stable, non-reversible reference for retained audit records."""
+        digest = hmac.new(
+            self.audit_hash_key,
+            b"support-workflow-control-plane-subject:v1:" + subject.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"sub:v1:{digest}"
 
     @staticmethod
     def database_target(dsn: str) -> tuple[str, str, str]:
@@ -143,8 +231,106 @@ class PostgresControlPlaneStore:
                 "UPDATE cp_runners SET expires_at=created_at + interval '90 days' WHERE expires_at IS NULL",
                 "ALTER TABLE cp_runners ALTER COLUMN expires_at SET NOT NULL",
             ),
+            4: (
+                """CREATE TABLE IF NOT EXISTS cp_admin_rate_limits (
+                workspace_id TEXT NOT NULL REFERENCES cp_workspaces(id) ON DELETE CASCADE,
+                actor_subject TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('invitation.create', 'runner.enrollment.create')),
+                occurred_at TIMESTAMPTZ NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_admin_rate_limits_window ON cp_admin_rate_limits(workspace_id, actor_subject, action, occurred_at)",
+            ),
+            5: (
+                """CREATE TABLE IF NOT EXISTS cp_runner_session_rate_limits (
+                workspace_id TEXT NOT NULL REFERENCES cp_workspaces(id) ON DELETE CASCADE,
+                runner_id TEXT NOT NULL REFERENCES cp_runners(id) ON DELETE CASCADE,
+                actor_subject TEXT NOT NULL,
+                occurred_at TIMESTAMPTZ NOT NULL,
+                FOREIGN KEY(workspace_id, actor_subject)
+                    REFERENCES cp_memberships(workspace_id, subject) ON DELETE CASCADE
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_runner_session_rate_limits_window ON cp_runner_session_rate_limits(workspace_id, runner_id, actor_subject, occurred_at)",
+            ),
+            6: (
+                """CREATE TABLE IF NOT EXISTS cp_runner_events (
+                workspace_id TEXT NOT NULL REFERENCES cp_workspaces(id) ON DELETE CASCADE,
+                runner_id TEXT NOT NULL REFERENCES cp_runners(id) ON DELETE CASCADE,
+                event_id TEXT NOT NULL CHECK(length(event_id)=32),
+                sequence BIGINT NOT NULL CHECK(sequence > 0),
+                run_id TEXT NOT NULL CHECK(length(run_id) BETWEEN 1 AND 128),
+                case_id TEXT NOT NULL CHECK(length(case_id) BETWEEN 1 AND 128),
+                event_type TEXT NOT NULL CHECK(event_type IN (
+                    'workflow.started','draft.edited','model.review_failed',
+                    'model.review_unknown','decision.approved','decision.rejected',
+                    'publish.attempted','publish.succeeded','publish.failed','publish.unknown'
+                )),
+                occurred_at TIMESTAMPTZ NOT NULL,
+                payload JSONB NOT NULL,
+                payload_hash TEXT NOT NULL CHECK(length(payload_hash)=64),
+                received_at TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY(workspace_id, runner_id, event_id),
+                UNIQUE(workspace_id, runner_id, sequence)
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_runner_events_by_workspace ON cp_runner_events(workspace_id, occurred_at DESC, sequence DESC)",
+            ),
+            7: (
+                "CREATE INDEX IF NOT EXISTS cp_runner_events_by_received_at ON cp_runner_events(workspace_id, runner_id, received_at DESC)",
+            ),
+            8: (
+                "ALTER TABLE cp_runners ADD COLUMN IF NOT EXISTS app_url TEXT",
+            ),
+            9: (
+                "CREATE INDEX IF NOT EXISTS cp_workspaces_by_creator_time ON cp_workspaces(created_by, created_at)",
+            ),
+            10: (
+                "ALTER TABLE cp_memberships ADD COLUMN IF NOT EXISTS authz_generation TEXT",
+                "UPDATE cp_memberships SET authz_generation=gen_random_uuid()::text WHERE authz_generation IS NULL",
+                "ALTER TABLE cp_memberships ALTER COLUMN authz_generation SET DEFAULT gen_random_uuid()::text",
+                "ALTER TABLE cp_memberships ALTER COLUMN authz_generation SET NOT NULL",
+            ),
+            11: (
+                "ALTER TABLE cp_runner_events DROP CONSTRAINT IF EXISTS cp_runner_events_event_type_check",
+                """ALTER TABLE cp_runner_events ADD CONSTRAINT cp_runner_events_event_type_check
+                CHECK(event_type IN (
+                    'workflow.started','draft.edited','model.review_failed',
+                    'model.review_unknown','decision.approved','decision.rejected',
+                    'publish.attempted','publish.succeeded','publish.failed',
+                    'publish.unknown','publish.simulated'
+                ))""",
+            ),
+            12: (
+                "ALTER TABLE cp_runners ADD COLUMN IF NOT EXISTS previous_token_hash TEXT",
+                "ALTER TABLE cp_runners ADD COLUMN IF NOT EXISTS previous_token_expires_at TIMESTAMPTZ",
+                "ALTER TABLE cp_admin_rate_limits DROP CONSTRAINT IF EXISTS cp_admin_rate_limits_action_check",
+                """ALTER TABLE cp_admin_rate_limits ADD CONSTRAINT cp_admin_rate_limits_action_check
+                CHECK(action IN (
+                    'invitation.create', 'runner.enrollment.create', 'runner.credential.rotate'
+                ))""",
+            ),
+            13: (
+                """CREATE TABLE IF NOT EXISTS cp_runner_session_handoffs (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES cp_workspaces(id) ON DELETE CASCADE,
+                    runner_id TEXT NOT NULL REFERENCES cp_runners(id) ON DELETE CASCADE,
+                    subject TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    membership_generation TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    identity_expires_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    redeemed_at TIMESTAMPTZ
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_runner_session_handoffs_by_expiry ON cp_runner_session_handoffs(expires_at)",
+            ),
+            14: (),
         }
         with self._connect() as connection:
+            # Horizontal control-plane instances can initialize against the same
+            # database at once. Keep DDL and migration-version updates serialized.
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_MIGRATION_LOCK_KEY,)
+            )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS control_plane_schema_migrations (
                     version INTEGER PRIMARY KEY,
@@ -164,6 +350,8 @@ class PostgresControlPlaneStore:
                     continue
                 for statement in migrations[version]:
                     connection.execute(statement)
+                if version == 14:
+                    self._pseudonymize_legacy_audit_events(connection)
                 connection.execute(
                     "INSERT INTO control_plane_schema_migrations(version) VALUES (%s)",
                     (version,),
@@ -178,8 +366,8 @@ class PostgresControlPlaneStore:
         with self._connect() as connection:
             connection.execute("SELECT 1").fetchone()
 
-    @staticmethod
     def _audit(
+        self,
         connection,
         *,
         workspace_id: str,
@@ -196,13 +384,34 @@ class PostgresControlPlaneStore:
             (
                 uuid4().hex,
                 workspace_id,
-                actor_subject,
+                self.audit_subject_reference(actor_subject),
                 event_type,
                 target_type,
-                target_id,
+                (
+                    self.audit_subject_reference(target_id)
+                    if target_type == "membership"
+                    else target_id
+                ),
                 now,
             ),
         )
+
+    def _pseudonymize_legacy_audit_events(self, connection) -> None:
+        """Scrub raw OIDC subjects retained by pre-v14 audit rows transactionally."""
+        rows = connection.execute(
+            "SELECT id, actor_subject, target_type, target_id FROM cp_audit_events"
+        ).fetchall()
+        for row in rows:
+            actor = self.audit_subject_reference(row["actor_subject"])
+            target = (
+                self.audit_subject_reference(row["target_id"])
+                if row["target_type"] == "membership"
+                else row["target_id"]
+            )
+            connection.execute(
+                "UPDATE cp_audit_events SET actor_subject=%s, target_id=%s WHERE id=%s",
+                (actor, target, row["id"]),
+            )
 
     @staticmethod
     def _require_member(connection, workspace_id: str, subject: str) -> str:
@@ -223,6 +432,110 @@ class PostgresControlPlaneStore:
             raise WorkspaceNotFound(workspace_id)
 
     @staticmethod
+    def _check_admin_rate_limit(
+        connection,
+        *,
+        workspace_id: str,
+        actor_subject: str,
+        action: str,
+        limit: int,
+        now: datetime,
+    ) -> None:
+        """Check and record a bounded admin action while the workspace row is locked."""
+        if action not in {
+            "invitation.create",
+            "runner.enrollment.create",
+            "runner.credential.rotate",
+        }:
+            raise ValueError("Unsupported control-plane rate-limit action.")
+        cutoff = now - _ADMIN_RATE_WINDOW
+        recent = connection.execute(
+            """SELECT occurred_at FROM cp_admin_rate_limits
+               WHERE workspace_id=%s AND actor_subject=%s AND action=%s AND occurred_at>%s
+               ORDER BY occurred_at ASC LIMIT %s""",
+            (workspace_id, actor_subject, action, cutoff, limit),
+        ).fetchall()
+        if len(recent) >= limit:
+            retry_after = math.ceil(
+                (recent[0]["occurred_at"] + _ADMIN_RATE_WINDOW - now).total_seconds()
+            )
+            raise RateLimitExceeded(retry_after)
+        connection.execute(
+            """INSERT INTO cp_admin_rate_limits(workspace_id, actor_subject, action, occurred_at)
+               VALUES (%s, %s, %s, %s)""",
+            (workspace_id, actor_subject, action, now),
+        )
+        # Keep the table bounded for active workspaces without a separate cleanup job.
+        connection.execute(
+            "DELETE FROM cp_admin_rate_limits WHERE workspace_id=%s AND occurred_at<=%s",
+            (workspace_id, now - timedelta(days=7)),
+        )
+
+    @staticmethod
+    def _check_runner_session_rate_limit(
+        connection,
+        *,
+        workspace_id: str,
+        runner_id: str,
+        actor_subject: str,
+        now: datetime,
+        limit: int = 30,
+    ) -> None:
+        """Serialize a single subject/runner quota across control-plane instances."""
+        lock_material = f"runner-session:{workspace_id}:{runner_id}:{actor_subject}"
+        lock_key = int.from_bytes(
+            hashlib.sha256(lock_material.encode("utf-8")).digest()[:8],
+            "big",
+            signed=True,
+        )
+        connection.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+        cutoff = now - timedelta(seconds=60)
+        recent = connection.execute(
+            """SELECT occurred_at FROM cp_runner_session_rate_limits
+               WHERE workspace_id=%s AND runner_id=%s AND actor_subject=%s AND occurred_at>%s
+               ORDER BY occurred_at ASC LIMIT %s""",
+            (workspace_id, runner_id, actor_subject, cutoff, limit),
+        ).fetchall()
+        if len(recent) >= limit:
+            retry_after = math.ceil(
+                (recent[0]["occurred_at"] + timedelta(seconds=60) - now).total_seconds()
+            )
+            raise RateLimitExceeded(retry_after)
+        connection.execute(
+            """INSERT INTO cp_runner_session_rate_limits(
+                   workspace_id, runner_id, actor_subject, occurred_at
+               ) VALUES (%s, %s, %s, %s)""",
+            (workspace_id, runner_id, actor_subject, now),
+        )
+        connection.execute(
+            "DELETE FROM cp_runner_session_rate_limits WHERE workspace_id=%s AND runner_id=%s AND occurred_at<=%s",
+            (workspace_id, runner_id, now - timedelta(days=2)),
+        )
+
+    @staticmethod
+    def _check_workspace_create_rate_limit(connection, *, subject: str, now: datetime) -> None:
+        """Serialize and cap workspace creation across control-plane instances."""
+        lock_material = f"workspace-create:{subject}"
+        lock_key = int.from_bytes(
+            hashlib.sha256(lock_material.encode("utf-8")).digest()[:8],
+            "big",
+            signed=True,
+        )
+        connection.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+        cutoff = now - _WORKSPACE_CREATE_RATE_WINDOW
+        recent = connection.execute(
+            """SELECT created_at FROM cp_workspaces
+               WHERE created_by=%s AND created_at>%s
+               ORDER BY created_at ASC LIMIT %s""",
+            (subject, cutoff, _WORKSPACE_CREATE_RATE_LIMIT),
+        ).fetchall()
+        if len(recent) >= _WORKSPACE_CREATE_RATE_LIMIT:
+            retry_after = math.ceil(
+                (recent[0]["created_at"] + _WORKSPACE_CREATE_RATE_WINDOW - now).total_seconds()
+            )
+            raise RateLimitExceeded(retry_after)
+
+    @staticmethod
     def _require_admin(
         role: str, *, allow_owner_invite: bool = False, target_role: str | None = None
     ) -> None:
@@ -238,6 +551,9 @@ class PostgresControlPlaneStore:
         workspace_id = uuid4().hex
         try:
             with self._connect() as connection:
+                self._check_workspace_create_rate_limit(
+                    connection, subject=principal.subject, now=timestamp
+                )
                 connection.execute(
                     "INSERT INTO cp_workspaces(id, name, slug, created_at, created_by) VALUES (%s, %s, %s, %s, %s)",
                     (workspace_id, name, slug, timestamp, principal.subject),
@@ -282,7 +598,13 @@ class PostgresControlPlaneStore:
                    WHERE m.subject=%s ORDER BY w.name, w.id""",
                 (subject,),
             ).fetchall()
-        return [{**row, "created_at": row["created_at"].isoformat()} for row in rows]
+        return [
+            {
+                **row,
+                "created_at": row["created_at"].isoformat(),
+            }
+            for row in rows
+        ]
 
     def get_workspace(
         self, workspace_id: str, subject: str
@@ -308,7 +630,14 @@ class PostgresControlPlaneStore:
                    WHERE workspace_id=%s ORDER BY email, subject""",
                 (workspace_id,),
             ).fetchall()
-        return [{**row, "created_at": row["created_at"].isoformat()} for row in rows]
+        return [
+            {
+                **row,
+                "audit_subject_id": self.audit_subject_reference(row["subject"]),
+                "created_at": row["created_at"].isoformat(),
+            }
+            for row in rows
+        ]
 
     def create_invitation(
         self,
@@ -341,6 +670,14 @@ class PostgresControlPlaneStore:
             self._require_admin(
                 actor_role, allow_owner_invite=actor_role == "Owner", target_role=role
             )
+            self._check_admin_rate_limit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=principal.subject,
+                action="invitation.create",
+                limit=_INVITATION_RATE_LIMIT,
+                now=timestamp,
+            )
             existing = connection.execute(
                 "SELECT 1 FROM cp_memberships WHERE workspace_id=%s AND email=%s",
                 (workspace_id, email),
@@ -349,11 +686,22 @@ class PostgresControlPlaneStore:
                 raise WorkspaceConflict(
                     "That email already belongs to a workspace member."
                 )
-            connection.execute(
+            superseded = connection.execute(
                 """UPDATE cp_invitations SET revoked_at=%s
-                   WHERE workspace_id=%s AND email=%s AND accepted_at IS NULL AND revoked_at IS NULL""",
+                   WHERE workspace_id=%s AND email=%s AND accepted_at IS NULL AND revoked_at IS NULL
+                   RETURNING id""",
                 (timestamp, workspace_id, email),
-            )
+            ).fetchall()
+            for previous in superseded:
+                self._audit(
+                    connection,
+                    workspace_id=workspace_id,
+                    actor_subject=principal.subject,
+                    event_type="invitation.superseded",
+                    target_type="invitation",
+                    target_id=previous["id"],
+                    now=timestamp,
+                )
             connection.execute(
                 """INSERT INTO cp_invitations(
                     id, workspace_id, email, role, token_hash, created_by, created_at, expires_at
@@ -558,7 +906,7 @@ class PostgresControlPlaneStore:
                     "Only an owner can change an owner or admin role."
                 )
             connection.execute(
-                "UPDATE cp_memberships SET role=%s WHERE workspace_id=%s AND subject=%s",
+                "UPDATE cp_memberships SET role=%s, authz_generation=gen_random_uuid()::text WHERE workspace_id=%s AND subject=%s",
                 (role, workspace_id, target_subject),
             )
             self._audit(
@@ -633,7 +981,140 @@ class PostgresControlPlaneStore:
                    ORDER BY occurred_at DESC, id LIMIT %s""",
                 (workspace_id, limit),
             ).fetchall()
-        return [{**row, "occurred_at": row["occurred_at"].isoformat()} for row in rows]
+            runner_rows = connection.execute(
+                """SELECT runner_id, event_id, sequence, run_id, case_id,
+                          event_type, occurred_at, payload
+                   FROM cp_runner_events WHERE workspace_id=%s
+                   ORDER BY occurred_at DESC, sequence DESC LIMIT %s""",
+                (workspace_id, limit),
+            ).fetchall()
+        combined = [
+            {**row, "source": "control_plane", "occurred_at": row["occurred_at"].isoformat()}
+            for row in rows
+        ]
+        for row in runner_rows:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                import json
+
+                payload = json.loads(payload)
+            combined.append(
+                {
+                    "id": row["event_id"],
+                    "event_id": row["event_id"],
+                    "sequence": row["sequence"],
+                    "actor_subject": payload.get("actor_id") or f"runner:{row['runner_id']}",
+                    "actor_role": payload.get("actor_role"),
+                    "event_type": row["event_type"],
+                    "target_type": "support_run",
+                    "target_id": row["run_id"],
+                    "run_id": row["run_id"],
+                    "case_id": row["case_id"],
+                    "runner_id": row["runner_id"],
+                    "from_status": payload.get("from_status"),
+                    "to_status": payload.get("to_status"),
+                    "decision_version": payload.get("decision_version"),
+                    "score": payload.get("score"),
+                    "outcome": payload.get("outcome"),
+                    "model_calls_delta": payload.get("model_calls_delta"),
+                    "source": "runner",
+                    "occurred_at": row["occurred_at"].isoformat(),
+                }
+            )
+        combined.sort(key=lambda event: (event["occurred_at"], event.get("sequence", 0)), reverse=True)
+        return combined[:limit]
+
+    def record_runner_events(
+        self,
+        runner_id: str,
+        token: str,
+        events: list[dict[str, object]],
+        *,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Authenticate and idempotently persist a bounded metadata event batch."""
+        if (
+            not _SAFE_WORKSPACE_ID.fullmatch(runner_id)
+            or len(token) < 32
+            or not 1 <= len(events) <= 100
+        ):
+            raise RunnerCredentialInvalid("Runner event delivery is invalid.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        accepted: list[str] = []
+        with self._connect() as connection:
+            runner = connection.execute(
+                """SELECT workspace_id, token_hash, previous_token_hash,
+                          previous_token_expires_at, expires_at, revoked_at
+                   FROM cp_runners WHERE id=%s FOR UPDATE""",
+                (runner_id,),
+            ).fetchone()
+            if (
+                runner is None
+                or not _runner_credential_matches(
+                    runner, supplied_hash, now=timestamp
+                )
+            ):
+                raise RunnerCredentialInvalid("Runner credential is invalid.")
+
+            cutoff = timestamp - _RUNNER_EVENT_RATE_WINDOW
+            recent = connection.execute(
+                """SELECT COUNT(*) AS count, MIN(received_at) AS oldest
+                   FROM cp_runner_events
+                   WHERE workspace_id=%s AND runner_id=%s AND received_at>%s""",
+                (runner["workspace_id"], runner_id, cutoff),
+            ).fetchone()
+            recent_count = int(recent["count"])
+            new_event_count = 0
+
+            import json
+
+            for event in events:
+                serialized = json.dumps(
+                    event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                )
+                event_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+                existing = connection.execute(
+                    """SELECT payload_hash FROM cp_runner_events
+                       WHERE workspace_id=%s AND runner_id=%s AND event_id=%s""",
+                    (runner["workspace_id"], runner_id, event["event_id"]),
+                ).fetchone()
+                if existing is not None:
+                    if not hmac.compare_digest(existing["payload_hash"], event_hash):
+                        raise WorkspaceConflict("A runner event ID was reused with different metadata.")
+                    accepted.append(str(event["event_id"]))
+                    continue
+                sequence_owner = connection.execute(
+                    """SELECT event_id FROM cp_runner_events
+                       WHERE workspace_id=%s AND runner_id=%s AND sequence=%s""",
+                    (runner["workspace_id"], runner_id, event["sequence"]),
+                ).fetchone()
+                if sequence_owner is not None:
+                    raise WorkspaceConflict("A runner event sequence was reused.")
+                if recent_count + new_event_count >= _RUNNER_EVENT_RATE_LIMIT:
+                    oldest = recent["oldest"] or timestamp
+                    retry_after = math.ceil(
+                        (oldest + _RUNNER_EVENT_RATE_WINDOW - timestamp).total_seconds()
+                    )
+                    raise RateLimitExceeded(retry_after)
+                occurred_at = event["occurred_at"]
+                if isinstance(occurred_at, str):
+                    occurred_at = datetime.fromisoformat(occurred_at)
+                connection.execute(
+                    """INSERT INTO cp_runner_events(
+                        workspace_id, runner_id, event_id, sequence, run_id, case_id,
+                        event_type, occurred_at, payload, payload_hash, received_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (
+                        runner["workspace_id"], runner_id, event["event_id"],
+                        event["sequence"], event["run_id"], event["case_id"],
+                        event["event_type"], occurred_at, self._jsonb(event),
+                        event_hash, timestamp,
+                    ),
+                )
+                accepted.append(str(event["event_id"]))
+                new_event_count += 1
+        return accepted
 
     def create_runner_enrollment(
         self,
@@ -642,6 +1123,7 @@ class PostgresControlPlaneStore:
         *,
         name: str,
         token: str,
+        app_url: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
     ) -> dict[str, object]:
@@ -649,6 +1131,7 @@ class PostgresControlPlaneStore:
         display_name = name.strip()
         if not display_name or len(display_name) > 100 or len(token) < 32:
             raise ValueError("Runner name or enrollment token is invalid.")
+        normalized_app_url = normalize_runner_application_url(app_url)
         timestamp = (now or datetime.now(UTC)).astimezone(UTC)
         expiration = (expires_at or timestamp + timedelta(days=90)).astimezone(UTC)
         if expiration <= timestamp or expiration > timestamp + timedelta(days=90):
@@ -661,10 +1144,18 @@ class PostgresControlPlaneStore:
                 connection, workspace_id, principal.subject
             )
             self._require_admin(actor_role)
+            self._check_admin_rate_limit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=principal.subject,
+                action="runner.enrollment.create",
+                limit=_RUNNER_ENROLLMENT_RATE_LIMIT,
+                now=timestamp,
+            )
             connection.execute(
                 """INSERT INTO cp_runners(
-                    id, workspace_id, name, token_hash, created_by, created_at, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                    id, workspace_id, name, token_hash, created_by, created_at, expires_at, app_url
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     runner_id,
                     workspace_id,
@@ -673,6 +1164,7 @@ class PostgresControlPlaneStore:
                     principal.subject,
                     timestamp,
                     expiration,
+                    normalized_app_url,
                 ),
             )
             self._audit(
@@ -691,6 +1183,7 @@ class PostgresControlPlaneStore:
             "created_by": principal.subject,
             "created_at": timestamp.isoformat(),
             "expires_at": expiration.isoformat(),
+            "app_url": normalized_app_url,
             "last_heartbeat_at": None,
             "revoked_at": None,
         }
@@ -703,7 +1196,7 @@ class PostgresControlPlaneStore:
             self._require_member(connection, workspace_id, subject)
             rows = connection.execute(
                 """SELECT id, name, created_by, created_at, expires_at,
-                          last_heartbeat_at, revoked_at
+                          last_heartbeat_at, revoked_at, app_url
                    FROM cp_runners WHERE workspace_id=%s ORDER BY created_at, id""",
                 (workspace_id,),
             ).fetchall()
@@ -723,6 +1216,78 @@ class PostgresControlPlaneStore:
             for row in rows
         ]
 
+    def rotate_runner_credential(
+        self,
+        workspace_id: str,
+        runner_id: str,
+        principal: Principal,
+        *,
+        token: str,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Rotate a runner secret and briefly accept the immediately previous token."""
+        self._validate_workspace_id(workspace_id)
+        if not _SAFE_WORKSPACE_ID.fullmatch(runner_id) or len(token) < 32:
+            raise WorkspaceNotFound(runner_id)
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._connect() as connection:
+            self._lock_workspace(connection, workspace_id)
+            self._require_admin(
+                self._require_member(connection, workspace_id, principal.subject)
+            )
+            self._check_admin_rate_limit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=principal.subject,
+                action="runner.credential.rotate",
+                limit=_RUNNER_CREDENTIAL_ROTATION_RATE_LIMIT,
+                now=timestamp,
+            )
+            runner = connection.execute(
+                """SELECT id, name, token_hash, expires_at, revoked_at, app_url
+                   FROM cp_runners WHERE id=%s AND workspace_id=%s FOR UPDATE""",
+                (runner_id, workspace_id),
+            ).fetchone()
+            if (
+                runner is None
+                or runner["revoked_at"] is not None
+                or runner["expires_at"] <= timestamp
+            ):
+                raise WorkspaceNotFound(runner_id)
+            previous_expiry = min(
+                timestamp + _RUNNER_CREDENTIAL_OVERLAP, runner["expires_at"]
+            )
+            connection.execute(
+                """UPDATE cp_runners
+                   SET previous_token_hash=token_hash,
+                       previous_token_expires_at=%s,
+                       token_hash=%s
+                   WHERE id=%s AND workspace_id=%s""",
+                (
+                    previous_expiry,
+                    hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                    runner_id,
+                    workspace_id,
+                ),
+            )
+            self._audit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=principal.subject,
+                event_type="runner.credential_rotated",
+                target_type="runner",
+                target_id=runner_id,
+                now=timestamp,
+            )
+        return {
+            "id": runner["id"],
+            "workspace_id": workspace_id,
+            "name": runner["name"],
+            "expires_at": runner["expires_at"].isoformat(),
+            "previous_credential_expires_at": previous_expiry.isoformat(),
+            "app_url": runner["app_url"],
+        }
+
     def authorize_runner_session(
         self,
         workspace_id: str,
@@ -730,15 +1295,15 @@ class PostgresControlPlaneStore:
         subject: str,
         *,
         now: datetime | None = None,
-    ) -> str:
-        """Read the role and runner state together before issuing a delegated token."""
+    ) -> RunnerSessionGrant:
+        """Read the role, membership generation, and runner before issuing a token."""
         self._validate_workspace_id(workspace_id)
         if not _SAFE_WORKSPACE_ID.fullmatch(runner_id):
             raise WorkspaceNotFound(workspace_id)
         timestamp = (now or datetime.now(UTC)).astimezone(UTC)
         with self._connect() as connection:
             row = connection.execute(
-                """SELECT m.role, r.expires_at, r.revoked_at
+                """SELECT m.role, m.authz_generation, r.expires_at, r.revoked_at
                    FROM cp_memberships AS m
                    JOIN cp_runners AS r ON r.workspace_id=m.workspace_id
                    WHERE m.workspace_id=%s AND m.subject=%s AND r.id=%s
@@ -751,6 +1316,13 @@ class PostgresControlPlaneStore:
                 or row["expires_at"] <= timestamp
             ):
                 raise WorkspaceNotFound(workspace_id)
+            self._check_runner_session_rate_limit(
+                connection,
+                workspace_id=workspace_id,
+                runner_id=runner_id,
+                actor_subject=subject,
+                now=timestamp,
+            )
             self._audit(
                 connection,
                 workspace_id=workspace_id,
@@ -760,6 +1332,228 @@ class PostgresControlPlaneStore:
                 target_id=runner_id,
                 now=timestamp,
             )
+            return RunnerSessionGrant(
+                role=row["role"],
+                membership_generation=row["authz_generation"],
+            )
+
+    def create_runner_session_handoff(
+        self,
+        workspace_id: str,
+        runner_id: str,
+        principal: Principal,
+        *,
+        code: str,
+        now: datetime | None = None,
+        ttl: timedelta = timedelta(seconds=60),
+    ) -> datetime:
+        """Create a short-lived, hashed, single-use runner handoff code."""
+        self._validate_workspace_id(workspace_id)
+        if (
+            not _SAFE_WORKSPACE_ID.fullmatch(runner_id)
+            or not principal.subject
+            or principal.expires_at is None
+            or not 32 <= len(code) <= 128
+            or ttl <= timedelta(0)
+            or ttl > timedelta(minutes=2)
+        ):
+            raise RunnerHandoffInvalid("Runner handoff is invalid.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        identity_expiry = datetime.fromtimestamp(principal.expires_at, UTC)
+        expires_at = min(timestamp + ttl, identity_expiry - timedelta(seconds=40))
+        if expires_at <= timestamp + timedelta(seconds=30):
+            raise RunnerHandoffInvalid("Runner handoff is invalid.")
+        token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT m.role, m.authz_generation, r.expires_at, r.revoked_at
+                   FROM cp_memberships AS m
+                   JOIN cp_runners AS r ON r.workspace_id=m.workspace_id
+                   WHERE m.workspace_id=%s AND m.subject=%s AND r.id=%s
+                   FOR SHARE OF m, r""",
+                (workspace_id, principal.subject, runner_id),
+            ).fetchone()
+            if (
+                row is None
+                or row["revoked_at"] is not None
+                or row["expires_at"] <= timestamp
+            ):
+                raise WorkspaceNotFound(workspace_id)
+            self._check_runner_session_rate_limit(
+                connection,
+                workspace_id=workspace_id,
+                runner_id=runner_id,
+                actor_subject=principal.subject,
+                now=timestamp,
+            )
+            connection.execute(
+                """INSERT INTO cp_runner_session_handoffs(
+                       id, workspace_id, runner_id, subject, email,
+                       membership_generation, token_hash, identity_expires_at,
+                       created_at, expires_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    uuid4().hex,
+                    workspace_id,
+                    runner_id,
+                    principal.subject,
+                    principal.email,
+                    row["authz_generation"],
+                    token_hash,
+                    identity_expiry,
+                    timestamp,
+                    expires_at,
+                ),
+            )
+            self._audit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=principal.subject,
+                event_type="runner.session_handoff_issued",
+                target_type="runner",
+                target_id=runner_id,
+                now=timestamp,
+            )
+            # Handoff codes are valid for at most a minute. Reclaim old codes in
+            # bounded batches so abandoned popups cannot grow this table forever.
+            connection.execute(
+                """WITH expired AS (
+                       SELECT id FROM cp_runner_session_handoffs
+                       WHERE expires_at<=%s
+                       ORDER BY expires_at LIMIT 500
+                   )
+                   DELETE FROM cp_runner_session_handoffs AS handoff
+                   USING expired WHERE handoff.id=expired.id""",
+                (timestamp,),
+            )
+            return expires_at
+
+    def redeem_runner_session_handoff(
+        self,
+        code: str,
+        *,
+        workspace_id: str,
+        runner_id: str,
+        now: datetime | None = None,
+    ) -> RunnerSessionHandoffGrant:
+        """Atomically consume a handoff code and recheck its membership binding."""
+        if (
+            not _SAFE_WORKSPACE_ID.fullmatch(workspace_id)
+            or not _SAFE_WORKSPACE_ID.fullmatch(runner_id)
+            or not isinstance(code, str)
+            or not 32 <= len(code) <= 128
+        ):
+            raise RunnerHandoffInvalid("Runner handoff is invalid.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        with self._connect() as connection:
+            handoff = connection.execute(
+                """SELECT id, workspace_id, runner_id, subject, email,
+                          membership_generation, identity_expires_at, expires_at,
+                          redeemed_at
+                   FROM cp_runner_session_handoffs
+                   WHERE token_hash=%s FOR UPDATE""",
+                (token_hash,),
+            ).fetchone()
+            if (
+                handoff is None
+                or handoff["redeemed_at"] is not None
+                or handoff["expires_at"] <= timestamp
+                or handoff["identity_expires_at"] <= timestamp + timedelta(seconds=30)
+                or handoff["workspace_id"] != workspace_id
+                or handoff["runner_id"] != runner_id
+            ):
+                raise RunnerHandoffInvalid("Runner handoff is invalid or expired.")
+            current = connection.execute(
+                """SELECT m.role, m.authz_generation, r.expires_at, r.revoked_at
+                   FROM cp_memberships AS m
+                   JOIN cp_runners AS r ON r.workspace_id=m.workspace_id
+                   WHERE m.workspace_id=%s AND m.subject=%s AND r.id=%s
+                   FOR SHARE OF m, r""",
+                (workspace_id, handoff["subject"], runner_id),
+            ).fetchone()
+            if (
+                current is None
+                or current["revoked_at"] is not None
+                or current["expires_at"] <= timestamp
+                or not hmac.compare_digest(
+                    current["authz_generation"], handoff["membership_generation"]
+                )
+            ):
+                raise RunnerHandoffInvalid("Runner handoff is invalid or expired.")
+            connection.execute(
+                """UPDATE cp_runner_session_handoffs SET redeemed_at=%s
+                   WHERE id=%s AND redeemed_at IS NULL""",
+                (timestamp, handoff["id"]),
+            )
+            self._audit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=handoff["subject"],
+                event_type="runner.session_handoff_redeemed",
+                target_type="runner",
+                target_id=runner_id,
+                now=timestamp,
+            )
+            return RunnerSessionHandoffGrant(
+                workspace_id=workspace_id,
+                runner_id=runner_id,
+                subject=handoff["subject"],
+                email=handoff["email"],
+                role=current["role"],
+                membership_generation=current["authz_generation"],
+                identity_expires_at=handoff["identity_expires_at"],
+            )
+
+    def authorize_runner_action(
+        self,
+        workspace_id: str,
+        runner_id: str,
+        subject: str,
+        action: str,
+        *,
+        membership_generation: str,
+        now: datetime | None = None,
+    ) -> str:
+        """Recheck current membership and runner state for a protected action."""
+        allowed_roles = _RUNNER_ACTION_ROLES.get(action)
+        if allowed_roles is None:
+            raise MembershipDenied("Workspace action is not permitted.")
+        self._validate_workspace_id(workspace_id)
+        if not _SAFE_WORKSPACE_ID.fullmatch(runner_id):
+            raise WorkspaceNotFound(workspace_id)
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT m.role, m.authz_generation, r.expires_at, r.revoked_at
+                   FROM cp_memberships AS m
+                   JOIN cp_runners AS r ON r.workspace_id=m.workspace_id
+                   WHERE m.workspace_id=%s AND m.subject=%s AND r.id=%s
+                   FOR SHARE OF m, r""",
+                (workspace_id, subject, runner_id),
+            ).fetchone()
+            if (
+                row is None
+                or row["revoked_at"] is not None
+                or row["expires_at"] <= timestamp
+                or not isinstance(membership_generation, str)
+                or not hmac.compare_digest(
+                    row["authz_generation"], membership_generation
+                )
+            ):
+                raise WorkspaceNotFound(workspace_id)
+            if row["role"] not in allowed_roles:
+                raise MembershipDenied("Current workspace role cannot perform this action.")
+            if action == "publish_ticket_reply":
+                self._audit(
+                    connection,
+                    workspace_id=workspace_id,
+                    actor_subject=subject,
+                    event_type="runner.external_write_authorized",
+                    target_type="runner",
+                    target_id=runner_id,
+                    now=timestamp,
+                )
             return row["role"]
 
     def revoke_runner(
@@ -797,6 +1591,46 @@ class PostgresControlPlaneStore:
                 now=timestamp,
             )
 
+    def set_runner_app_url(
+        self,
+        workspace_id: str,
+        runner_id: str,
+        principal: Principal,
+        app_url: str | None,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        self._validate_workspace_id(workspace_id)
+        if not _SAFE_WORKSPACE_ID.fullmatch(runner_id):
+            raise WorkspaceNotFound(runner_id)
+        normalized_app_url = normalize_runner_application_url(app_url)
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._connect() as connection:
+            self._lock_workspace(connection, workspace_id)
+            self._require_admin(
+                self._require_member(connection, workspace_id, principal.subject)
+            )
+            cursor = connection.execute(
+                "UPDATE cp_runners SET app_url=%s WHERE id=%s AND workspace_id=%s",
+                (normalized_app_url, runner_id, workspace_id),
+            )
+            if cursor.rowcount != 1:
+                raise WorkspaceNotFound(runner_id)
+            self._audit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=principal.subject,
+                event_type="runner.application_url_changed",
+                target_type="runner",
+                target_id=runner_id,
+                now=timestamp,
+            )
+            row = connection.execute(
+                "SELECT id, app_url FROM cp_runners WHERE id=%s AND workspace_id=%s",
+                (runner_id, workspace_id),
+            ).fetchone()
+        return {"id": row["id"], "app_url": row["app_url"]}
+
     def record_runner_heartbeat(
         self,
         runner_id: str,
@@ -810,16 +1644,26 @@ class PostgresControlPlaneStore:
         supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT token_hash, expires_at, revoked_at FROM cp_runners WHERE id=%s FOR UPDATE",
+                """SELECT token_hash, previous_token_hash,
+                          previous_token_expires_at, expires_at, revoked_at,
+                          last_heartbeat_at
+                   FROM cp_runners WHERE id=%s FOR UPDATE""",
                 (runner_id,),
             ).fetchone()
             if (
                 row is None
-                or row["revoked_at"] is not None
-                or row["expires_at"] <= timestamp
-                or not hmac.compare_digest(row["token_hash"], supplied_hash)
+                or not _runner_credential_matches(
+                    row, supplied_hash, now=timestamp
+                )
             ):
                 raise RunnerCredentialInvalid("Runner credential is invalid.")
+            last_heartbeat = row.get("last_heartbeat_at")
+            if last_heartbeat is not None:
+                retry_after = math.ceil(
+                    (last_heartbeat + timedelta(seconds=15) - timestamp).total_seconds()
+                )
+                if retry_after > 0:
+                    raise RateLimitExceeded(retry_after)
             connection.execute(
                 "UPDATE cp_runners SET last_heartbeat_at=%s WHERE id=%s",
                 (timestamp, runner_id),

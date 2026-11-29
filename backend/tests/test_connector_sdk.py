@@ -6,6 +6,7 @@ from app.connector_sdk import (
     ConnectorRegistrationError,
     ITSMConnectorRegistry,
     KnowledgeSourceAdapter,
+    KnowledgeSourceRegistry,
 )
 from app.itsm import JiraConfig, JiraServiceManagementAdapter
 
@@ -97,3 +98,68 @@ def test_confluence_implements_the_read_only_knowledge_contract() -> None:
     assert adapter.capabilities == frozenset(
         {"connection_check", "search", "versioned_evidence"}
     )
+
+
+def test_knowledge_registry_constructs_an_explicitly_registered_adapter() -> None:
+    from app.confluence import ConfluenceAdapter, ConfluenceConfig
+
+    config = ConfluenceConfig(
+        base_url="https://example.atlassian.net",
+        email="agent@example.test",
+        api_token="synthetic-token",
+        space_keys=("HELP",),
+    )
+    registry = KnowledgeSourceRegistry()
+    registry.register("confluence-cloud", ConfluenceAdapter)
+
+    adapter = registry.create("confluence-cloud", config)
+
+    assert isinstance(adapter, KnowledgeSourceAdapter)
+    assert adapter.provider_id == "confluence-cloud"
+    assert adapter.capabilities == frozenset(
+        {"connection_check", "search", "versioned_evidence"}
+    )
+    with pytest.raises(ConnectorRegistrationError, match="already registered"):
+        registry.register("confluence-cloud", ConfluenceAdapter)
+    with pytest.raises(ConnectorRegistrationError, match="not implemented"):
+        registry.create("unknown-source")
+
+
+def test_knowledge_registry_rejects_adapters_with_write_capabilities() -> None:
+    from app.confluence import ConfluenceAdapter, ConfluenceConfig
+
+    class WritableKnowledgeAdapter(ConfluenceAdapter):
+        capabilities = frozenset({"search", "write_page"})
+
+    config = ConfluenceConfig(
+        base_url="https://example.atlassian.net",
+        email="agent@example.test",
+        api_token="synthetic-token",
+        space_keys=("HELP",),
+    )
+    registry = KnowledgeSourceRegistry()
+    registry.register(
+        "confluence-cloud", lambda _configuration: WritableKnowledgeAdapter(config)
+    )
+
+    with pytest.raises(ConnectorRegistrationError, match="unsupported capabilities"):
+        registry.create("confluence-cloud")
+
+
+def test_knowledge_registry_requires_an_explicit_connection_check() -> None:
+    from app.confluence import ConfluenceAdapter, ConfluenceConfig
+
+    class SearchOnlyAdapter(ConfluenceAdapter):
+        capabilities = frozenset({"search"})
+
+    config = ConfluenceConfig(
+        base_url="https://example.atlassian.net",
+        email="agent@example.test",
+        api_token="synthetic-token",
+        space_keys=("HELP",),
+    )
+    registry = KnowledgeSourceRegistry()
+    registry.register("confluence-cloud", lambda _configuration: SearchOnlyAdapter(config))
+
+    with pytest.raises(ConnectorRegistrationError, match="connection_check and search"):
+        registry.create("confluence-cloud")

@@ -1,13 +1,15 @@
-"""Local API and durable registry for editable workflow definitions.
+"""API and durable registry for editable workflow definitions.
 
-These endpoints are intentionally part of the loopback-only prototype. They
-provide versioned workflow editing but do not imply hosted authentication,
-tenant isolation, runner execution, or production persistence.
+Workflow definitions use local SQLite by default or the opt-in customer-runner
+Postgres registry. Registry records are scoped to the active workspace, but the
+API remains a constrained starter execution bridge rather than a hosted control
+plane or complete multi-tenant SaaS boundary.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 from contextlib import closing
@@ -21,7 +23,8 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from .store import configured_store_path
+from .execution_plan import validate_execution_topology
+from .store import LOCAL_WORKSPACE_ID, configured_store_path
 from .workflow_definitions import (
     PublishedWorkflow,
     WorkflowDefinition,
@@ -36,49 +39,151 @@ class DraftWrite(BaseModel):
 
 
 class WorkflowRegistry:
-    """SQLite-backed local registry with immutable published snapshots."""
+    """Workspace-scoped SQLite registry with immutable published snapshots."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.workspace_id = LOCAL_WORKSPACE_ID
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._migrate_workspace_scope(connection)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+        return {
+            str(row["name"])
+            for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+
+    @classmethod
+    def _migrate_workspace_scope(cls, connection: sqlite3.Connection) -> None:
+        """Scope old workflow rows and preserve any existing runner binding."""
+        identity_columns = cls._table_columns(connection, "workflow_runner_identity")
+        legacy_identity = None
+        if identity_columns and "singleton" in identity_columns:
+            legacy_identity = connection.execute(
+                "SELECT workspace_id, runner_id FROM workflow_runner_identity WHERE singleton=1"
+            ).fetchone()
+        legacy_workspace = (
+            str(legacy_identity["workspace_id"])
+            if legacy_identity is not None
+            else LOCAL_WORKSPACE_ID
+        )
+
+        schemas = {
+            "workflow_drafts": """CREATE TABLE {name} (
+                workspace_id TEXT NOT NULL,
+                workflow_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (workspace_id, workflow_id)
+            )""",
+            "workflow_versions": """CREATE TABLE {name} (
+                workspace_id TEXT NOT NULL,
+                workflow_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                published_at TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (workspace_id, workflow_id, version)
+            )""",
+            "workflow_audit_events": """CREATE TABLE {name} (
+                workspace_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                workflow_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                revision INTEGER,
+                occurred_at TEXT NOT NULL,
+                content_hash TEXT,
+                PRIMARY KEY (workspace_id, event_id)
+            )""",
+        }
+        legacy_columns = {
+            "workflow_drafts": ("workflow_id", "version", "revision", "payload", "updated_at"),
+            "workflow_versions": ("workflow_id", "version", "content_hash", "published_at", "payload"),
+            "workflow_audit_events": ("event_id", "workflow_id", "event_type", "version", "revision", "occurred_at", "content_hash"),
+        }
+        for table, schema in schemas.items():
+            columns = cls._table_columns(connection, table)
+            if not columns:
+                connection.execute(schema.format(name=table))
+                continue
+            if "workspace_id" in columns:
+                continue
+            temporary = f"{table}_workspace_migration"
+            connection.execute(f"DROP TABLE IF EXISTS {temporary}")
+            connection.execute(schema.format(name=temporary))
+            select_columns = ", ".join(legacy_columns[table])
             connection.execute(
-                """CREATE TABLE IF NOT EXISTS workflow_drafts (
-                    workflow_id TEXT PRIMARY KEY,
-                    version INTEGER NOT NULL,
-                    revision INTEGER NOT NULL,
-                    payload TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )"""
+                f"INSERT INTO {temporary}(workspace_id, {select_columns}) "
+                f"SELECT ?, {select_columns} FROM {table}",
+                (legacy_workspace,),
             )
+            connection.execute(f"DROP TABLE {table}")
+            connection.execute(f"ALTER TABLE {temporary} RENAME TO {table}")
+
+        if identity_columns and "singleton" in identity_columns:
+            connection.execute("DROP TABLE workflow_runner_identity")
             connection.execute(
-                """CREATE TABLE IF NOT EXISTS workflow_versions (
-                    workflow_id TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    published_at TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    PRIMARY KEY (workflow_id, version)
-                )"""
-            )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS workflow_audit_events (
-                    event_id TEXT PRIMARY KEY,
-                    workflow_id TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    revision INTEGER,
-                    occurred_at TEXT NOT NULL,
-                    content_hash TEXT
-                )"""
-            )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS workflow_runner_identity (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                """CREATE TABLE workflow_runner_identity (
                     workspace_id TEXT NOT NULL,
-                    runner_id TEXT NOT NULL
+                    runner_id TEXT NOT NULL,
+                    PRIMARY KEY (workspace_id, runner_id)
                 )"""
             )
+            if legacy_identity is not None:
+                connection.execute(
+                    "INSERT INTO workflow_runner_identity(workspace_id, runner_id) VALUES (?, ?)",
+                    (legacy_identity["workspace_id"], legacy_identity["runner_id"]),
+                )
+        elif not identity_columns:
+            connection.execute(
+                """CREATE TABLE workflow_runner_identity (
+                    workspace_id TEXT NOT NULL,
+                    runner_id TEXT NOT NULL,
+                    PRIMARY KEY (workspace_id, runner_id)
+                )"""
+            )
+        else:
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS workflow_runner_identity_pair "
+                "ON workflow_runner_identity(workspace_id, runner_id)"
+            )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS workflow_registry_scope_state (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                local_adopted INTEGER NOT NULL CHECK(local_adopted IN (0, 1))
+            )"""
+        )
+        has_bound_identity = connection.execute(
+            "SELECT 1 FROM workflow_runner_identity WHERE workspace_id<>? LIMIT 1",
+            (LOCAL_WORKSPACE_ID,),
+        ).fetchone() is not None
+        connection.execute(
+            "INSERT OR IGNORE INTO workflow_registry_scope_state(singleton, local_adopted) VALUES (1, ?)",
+            (int(legacy_identity is not None or has_bound_identity),),
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS workflow_drafts_by_workspace "
+            "ON workflow_drafts(workspace_id, workflow_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS workflow_versions_by_workspace "
+            "ON workflow_versions(workspace_id, workflow_id, version DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS workflow_audit_by_workspace "
+            "ON workflow_audit_events(workspace_id, workflow_id, occurred_at, event_id)"
+        )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -91,20 +196,58 @@ class WorkflowRegistry:
             r"[a-f0-9]{32}", runner_id
         ):
             raise ValueError("Workspace and runner IDs must be control-plane resource IDs.")
+        if workspace_id == LOCAL_WORKSPACE_ID:
+            raise ValueError("The reserved local workspace scope cannot be bound to a runner.")
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute(
-                "SELECT workspace_id, runner_id FROM workflow_runner_identity WHERE singleton = 1"
+            adoption = connection.execute(
+                "SELECT local_adopted FROM workflow_registry_scope_state WHERE singleton=1"
             ).fetchone()
-            if current is None:
+            adopt_local = adoption is not None and not adoption["local_adopted"]
+            if adopt_local:
+                for table in ("workflow_drafts", "workflow_versions", "workflow_audit_events"):
+                    if table == "workflow_drafts":
+                        conflict = connection.execute(
+                            """SELECT 1 FROM workflow_drafts local
+                               JOIN workflow_drafts target ON target.workflow_id=local.workflow_id
+                               WHERE local.workspace_id=? AND target.workspace_id=? LIMIT 1""",
+                            (LOCAL_WORKSPACE_ID, workspace_id),
+                        ).fetchone()
+                    elif table == "workflow_versions":
+                        conflict = connection.execute(
+                            """SELECT 1 FROM workflow_versions local
+                               JOIN workflow_versions target
+                                 ON target.workflow_id=local.workflow_id AND target.version=local.version
+                               WHERE local.workspace_id=? AND target.workspace_id=? LIMIT 1""",
+                            (LOCAL_WORKSPACE_ID, workspace_id),
+                        ).fetchone()
+                    else:
+                        conflict = connection.execute(
+                            """SELECT 1 FROM workflow_audit_events local
+                               JOIN workflow_audit_events target ON target.event_id=local.event_id
+                               WHERE local.workspace_id=? AND target.workspace_id=? LIMIT 1""",
+                            (LOCAL_WORKSPACE_ID, workspace_id),
+                        ).fetchone()
+                    if conflict is not None:
+                        raise RuntimeError(
+                            "Local workflow data conflicts with the target workspace; export or resolve it before binding."
+                        )
+            connection.execute(
+                "INSERT OR IGNORE INTO workflow_runner_identity(workspace_id, runner_id) VALUES (?, ?)",
+                (workspace_id, runner_id),
+            )
+            if adopt_local:
+                for table in ("workflow_drafts", "workflow_versions", "workflow_audit_events"):
+                    connection.execute(
+                        f"UPDATE {table} SET workspace_id=? WHERE workspace_id=?",
+                        (workspace_id, LOCAL_WORKSPACE_ID),
+                    )
                 connection.execute(
-                    "INSERT INTO workflow_runner_identity(singleton, workspace_id, runner_id) VALUES (1, ?, ?)",
-                    (workspace_id, runner_id),
+                    "UPDATE workflow_registry_scope_state SET local_adopted=1 WHERE singleton=1"
                 )
-            elif current["workspace_id"] != workspace_id or current["runner_id"] != runner_id:
-                raise RuntimeError("Workflow database is already bound to another workspace runner.")
             connection.commit()
+            self.workspace_id = workspace_id
         except Exception:
             connection.rollback()
             raise
@@ -122,17 +265,18 @@ class WorkflowRegistry:
                           v.version AS published_version,
                           v.published_at AS published_at
                    FROM (
-                       SELECT workflow_id FROM workflow_drafts
+                       SELECT workflow_id FROM workflow_drafts WHERE workspace_id = ?
                        UNION
-                       SELECT workflow_id FROM workflow_versions
+                       SELECT workflow_id FROM workflow_versions WHERE workspace_id = ?
                    ) AS ids
-                   LEFT JOIN workflow_drafts d ON d.workflow_id = ids.workflow_id
-                   LEFT JOIN workflow_versions v ON v.workflow_id = ids.workflow_id
+                   LEFT JOIN workflow_drafts d ON d.workspace_id = ? AND d.workflow_id = ids.workflow_id
+                   LEFT JOIN workflow_versions v ON v.workspace_id = ? AND v.workflow_id = ids.workflow_id
                      AND v.version = (
                        SELECT MAX(v2.version) FROM workflow_versions v2
-                       WHERE v2.workflow_id = ids.workflow_id
+                       WHERE v2.workspace_id = ? AND v2.workflow_id = ids.workflow_id
                      )
-                   ORDER BY ids.workflow_id"""
+                   ORDER BY ids.workflow_id""",
+                (self.workspace_id, self.workspace_id, self.workspace_id, self.workspace_id, self.workspace_id),
             ).fetchall()
         results: list[dict[str, Any]] = []
         for row in rows:
@@ -153,12 +297,12 @@ class WorkflowRegistry:
     def get_bundle(self, workflow_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as connection:
             draft = connection.execute(
-                "SELECT version, revision, payload, updated_at FROM workflow_drafts WHERE workflow_id = ?",
-                (workflow_id,),
+                "SELECT version, revision, payload, updated_at FROM workflow_drafts WHERE workspace_id = ? AND workflow_id = ?",
+                (self.workspace_id, workflow_id),
             ).fetchone()
             versions = connection.execute(
-                "SELECT version, content_hash, published_at, payload FROM workflow_versions WHERE workflow_id = ? ORDER BY version DESC",
-                (workflow_id,),
+                "SELECT version, content_hash, published_at, payload FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ? ORDER BY version DESC",
+                (self.workspace_id, workflow_id),
             ).fetchall()
         if draft is None and not versions:
             return None
@@ -187,8 +331,8 @@ class WorkflowRegistry:
         """Load one frozen published snapshot and verify its stored digest."""
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT content_hash, published_at, payload FROM workflow_versions WHERE workflow_id = ? AND version = ?",
-                (workflow_id, version),
+                "SELECT content_hash, published_at, payload FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ? AND version = ?",
+                (self.workspace_id, workflow_id, version),
             ).fetchone()
         if row is None:
             return None
@@ -214,14 +358,14 @@ class WorkflowRegistry:
         with closing(self._connect()) as connection:
             rows = connection.execute(
                 """SELECT event_id, event_type, version, revision, occurred_at, content_hash
-                   FROM workflow_audit_events WHERE workflow_id = ?
+                   FROM workflow_audit_events WHERE workspace_id = ? AND workflow_id = ?
                    ORDER BY occurred_at, event_id""",
-                (workflow_id,),
+                (self.workspace_id, workflow_id),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    @staticmethod
     def _append_audit(
+        self,
         connection: sqlite3.Connection,
         *,
         workflow_id: str,
@@ -232,9 +376,10 @@ class WorkflowRegistry:
     ) -> None:
         connection.execute(
             """INSERT INTO workflow_audit_events(
-                event_id, workflow_id, event_type, version, revision, occurred_at, content_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                workspace_id, event_id, workflow_id, event_type, version, revision, occurred_at, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
+                self.workspace_id,
                 uuid4().hex,
                 workflow_id,
                 event_type,
@@ -256,8 +401,8 @@ class WorkflowRegistry:
         try:
             connection.execute("BEGIN IMMEDIATE")
             latest = connection.execute(
-                "SELECT MAX(version) AS version FROM workflow_versions WHERE workflow_id = ?",
-                (definition.id,),
+                "SELECT MAX(version) AS version FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ?",
+                (self.workspace_id, definition.id),
             ).fetchone()["version"]
             required_version = (latest or 0) + 1
             if definition.version != required_version:
@@ -265,16 +410,16 @@ class WorkflowRegistry:
                     f"Draft version must be the next version ({required_version})."
                 )
             current = connection.execute(
-                "SELECT revision FROM workflow_drafts WHERE workflow_id = ?",
-                (definition.id,),
+                "SELECT revision FROM workflow_drafts WHERE workspace_id = ? AND workflow_id = ?",
+                (self.workspace_id, definition.id),
             ).fetchone()
             if current is None:
                 if expected_revision is not None:
                     raise ValueError("This draft no longer exists; reload the workflow.")
                 revision = 1
                 connection.execute(
-                    "INSERT INTO workflow_drafts(workflow_id, version, revision, payload, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (definition.id, definition.version, revision, payload, timestamp),
+                    "INSERT INTO workflow_drafts(workspace_id, workflow_id, version, revision, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (self.workspace_id, definition.id, definition.version, revision, payload, timestamp),
                 )
                 event_type = "draft.created"
             else:
@@ -282,8 +427,8 @@ class WorkflowRegistry:
                     raise ValueError("Draft revision changed; reload before saving.")
                 revision = current["revision"] + 1
                 connection.execute(
-                    "UPDATE workflow_drafts SET version = ?, revision = ?, payload = ?, updated_at = ? WHERE workflow_id = ?",
-                    (definition.version, revision, payload, timestamp, definition.id),
+                    "UPDATE workflow_drafts SET version = ?, revision = ?, payload = ?, updated_at = ? WHERE workspace_id = ? AND workflow_id = ?",
+                    (definition.version, revision, payload, timestamp, self.workspace_id, definition.id),
                 )
                 event_type = "draft.saved"
             self._append_audit(
@@ -309,16 +454,17 @@ class WorkflowRegistry:
         try:
             connection.execute("BEGIN IMMEDIATE")
             current = connection.execute(
-                "SELECT revision, payload FROM workflow_drafts WHERE workflow_id = ?",
-                (definition.id,),
+                "SELECT revision, payload FROM workflow_drafts WHERE workspace_id = ? AND workflow_id = ?",
+                (self.workspace_id, definition.id),
             ).fetchone()
             if current is None or current["revision"] != expected_revision:
                 raise ValueError("Draft revision changed; reload before publishing.")
             if current["payload"] != definition.model_dump_json(exclude_none=False):
                 raise ValueError("Published content must match the saved draft exactly.")
             connection.execute(
-                "INSERT INTO workflow_versions(workflow_id, version, content_hash, published_at, payload) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO workflow_versions(workspace_id, workflow_id, version, content_hash, published_at, payload) VALUES (?, ?, ?, ?, ?, ?)",
                 (
+                    self.workspace_id,
                     frozen.workflow_id,
                     frozen.version,
                     frozen.content_hash,
@@ -335,8 +481,8 @@ class WorkflowRegistry:
                 content_hash=frozen.content_hash,
             )
             connection.execute(
-                "DELETE FROM workflow_drafts WHERE workflow_id = ? AND revision = ?",
-                (definition.id, expected_revision),
+                "DELETE FROM workflow_drafts WHERE workspace_id = ? AND workflow_id = ? AND revision = ?",
+                (self.workspace_id, definition.id, expected_revision),
             )
             connection.commit()
             return frozen
@@ -351,8 +497,8 @@ class WorkflowRegistry:
         try:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
-                "SELECT revision, payload FROM workflow_drafts WHERE workflow_id = ?",
-                (workflow_id,),
+                "SELECT revision, payload FROM workflow_drafts WHERE workspace_id = ? AND workflow_id = ?",
+                (self.workspace_id, workflow_id),
             ).fetchone()
             if existing is not None:
                 connection.commit()
@@ -362,8 +508,8 @@ class WorkflowRegistry:
                     False,
                 )
             latest = connection.execute(
-                "SELECT payload FROM workflow_versions WHERE workflow_id = ? ORDER BY version DESC LIMIT 1",
-                (workflow_id,),
+                "SELECT payload FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ? ORDER BY version DESC LIMIT 1",
+                (self.workspace_id, workflow_id),
             ).fetchone()
             if latest is None:
                 raise KeyError(workflow_id)
@@ -373,8 +519,9 @@ class WorkflowRegistry:
             )
             revision = 1
             connection.execute(
-                "INSERT INTO workflow_drafts(workflow_id, version, revision, payload, updated_at) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO workflow_drafts(workspace_id, workflow_id, version, revision, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (
+                    self.workspace_id,
                     workflow_id,
                     draft.version,
                     revision,
@@ -403,7 +550,23 @@ def _workflow_registry_for_path(path: str) -> WorkflowRegistry:
     return WorkflowRegistry(Path(path))
 
 
-def configured_workflow_registry() -> WorkflowRegistry:
+@lru_cache(maxsize=4)
+def _postgres_workflow_registry_for_dsn(dsn: str, legacy_path: str):
+    from .postgres_workflow_registry import PostgresWorkflowRegistry
+
+    return PostgresWorkflowRegistry(dsn, legacy_sqlite_path=Path(legacy_path))
+
+
+def configured_workflow_registry() -> Any:
+    postgres_url = os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip()
+    if postgres_url:
+        if os.getenv("PRIVATE_LOCAL_MODE", "").strip().lower() in {"1", "true", "yes"}:
+            raise RuntimeError(
+                "PRIVATE_LOCAL_MODE refuses Postgres storage because the database host cannot be verified as local."
+            )
+        return _postgres_workflow_registry_for_dsn(
+            postgres_url, str(configured_store_path())
+        )
     return _workflow_registry_for_path(str(configured_store_path()))
 
 
@@ -465,10 +628,27 @@ def update_workflow_draft(workflow_id: str, write: DraftWrite, response: Respons
 def validate_workflow_draft(workflow_id: str, definition: WorkflowDefinition) -> dict[str, Any]:
     if definition.id != workflow_id:
         raise HTTPException(status_code=422, detail="Workflow ID does not match the route.")
-    issues = validate_workflow(definition)
+    issues = [asdict(issue) for issue in validate_workflow(definition)]
+    topology_issue = validate_execution_topology(definition)
+    topology_issues = (
+        [
+            {
+                "code": "runtime_topology_unsupported",
+                "message": topology_issue,
+                "node_id": None,
+                "connection_id": None,
+            }
+        ]
+        if topology_issue
+        else []
+    )
+    schema_valid = not issues
+    topology_supported = not topology_issues
     return {
-        "valid": not issues,
-        "issues": [asdict(issue) for issue in issues],
+        "valid": schema_valid and topology_supported,
+        "schema_valid": schema_valid,
+        "topology_supported": topology_supported,
+        "issues": issues + topology_issues,
     }
 
 
@@ -478,6 +658,12 @@ def publish_workflow_draft(workflow_id: str, write: DraftWrite) -> dict[str, Any
         raise HTTPException(status_code=422, detail="Workflow ID does not match the route.")
     if write.expected_revision is None:
         raise HTTPException(status_code=428, detail="expected_revision is required to publish.")
+    topology_issue = validate_execution_topology(write.definition)
+    if topology_issue:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Workflow cannot be published for execution: {topology_issue}",
+        )
     try:
         frozen = configured_workflow_registry().publish_draft(
             write.definition, expected_revision=write.expected_revision
