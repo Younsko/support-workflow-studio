@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from ipaddress import ip_address
@@ -122,7 +123,13 @@ class ProviderConfig:
     @property
     def live(self) -> bool:
         if self.provider == "ollama-local":
-            return bool(self.model and _is_ollama_local_endpoint(self.base_url))
+            return bool(
+                self.model
+                and is_ollama_local_endpoint(
+                    self.base_url,
+                    allow_compose_service=ollama_compose_endpoint_enabled(),
+                )
+            )
         return self.provider in {"openai-compatible", "anthropic"} and bool(
             self.api_key
         )
@@ -157,6 +164,37 @@ class ProviderConfig:
     @classmethod
     def judge_profile(cls) -> ProviderConfig | None:
         return cls._scoped_secondary_profile("JUDGE", max_calls=1)
+
+    @classmethod
+    def agent_profile(cls, profile_id: str) -> ProviderConfig | None:
+        """Resolve a named runner-side model profile without exposing its secret.
+
+        Workflow definitions store only this stable identifier. The concrete
+        endpoint and credential are resolved on the runner after the workflow
+        version is compiled, so secrets never become part of workflow metadata.
+        """
+        profiles = {
+            "primary": cls.from_env(),
+            "council": cls.council_profile(),
+            "judge": cls.judge_profile(),
+        }
+        profile = profiles.get(profile_id)
+        return profile if profile is not None and (profile.live or profile.provider == "demo") else None
+
+    @classmethod
+    def public_agent_profiles(cls) -> list[dict[str, str]]:
+        """Return only safe model labels and stable refs for UI configuration."""
+        public: list[dict[str, str]] = []
+        for profile_id in ("primary", "council", "judge"):
+            profile = cls.agent_profile(profile_id)
+            if profile is None:
+                continue
+            public.append({
+                "id": profile_id,
+                "provider": profile.provider,
+                "model": profile.model,
+            })
+        return public
 
     @classmethod
     def _scoped_secondary_profile(
@@ -220,7 +258,10 @@ async def check_provider_connection(config: ProviderConfig) -> dict[str, object]
     if config.provider == "demo":
         return {**result, "status": "ready", "endpoint_reachable": True, "model_available": True}
     if config.provider == "ollama-local":
-        if not _is_ollama_local_endpoint(config.base_url) or not config.model:
+        if not is_ollama_local_endpoint(
+            config.base_url,
+            allow_compose_service=ollama_compose_endpoint_enabled(),
+        ) or not config.model:
             return {**result, "status": "misconfigured"}
         url = f"{config.base_url.rstrip('/')}/api/tags"
         headers: dict[str, str] = {}
@@ -315,18 +356,32 @@ def _is_loopback_endpoint(base_url: str) -> bool:
     return address.is_loopback
 
 
-def _is_ollama_local_endpoint(base_url: str) -> bool:
-    if not _is_loopback_endpoint(base_url):
-        return False
-    parsed = urlparse(base_url)
+def ollama_compose_endpoint_enabled() -> bool:
+    """Whether the isolated Compose Ollama service is explicitly enabled."""
+    return os.getenv("SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED", "").strip().casefold() == "true"
+
+
+def is_ollama_local_endpoint(
+    base_url: str, *, allow_compose_service: bool = False
+) -> bool:
     try:
-        return (
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").casefold()
+        port = parsed.port
+        is_loopback = _is_loopback_endpoint(base_url)
+        is_compose_service = (
+            allow_compose_service
+            and host == "ollama"
+            and port == 11434
+            and parsed.scheme == "http"
+        )
+        return (is_loopback or is_compose_service) and (
             not parsed.username
             and not parsed.password
             and not parsed.query
             and not parsed.fragment
             and parsed.path in {"", "/"}
-            and parsed.port in (None, 80, 11434)
+            and (port in (None, 80, 11434) if is_loopback else port == 11434)
         )
     except ValueError:
         return False
@@ -377,12 +432,20 @@ def _anthropic_text(response_json: object) -> str:
     )
 
 
-def _model_output_limit() -> int:
+def configured_output_token_limit() -> int:
     try:
         value = int(os.getenv("MODEL_MAX_OUTPUT_TOKENS", "2048"))
     except ValueError:
         value = 2048
     return max(128, min(2048, value))
+
+
+def configured_model_input_limit_bytes() -> int:
+    try:
+        value = int(os.getenv("MODEL_MAX_INPUT_BYTES", "65536"))
+    except ValueError:
+        value = 65536
+    return max(4096, min(524288, value))
 
 
 def _rate_limit_delay(response: object, attempt: int) -> float:
@@ -408,11 +471,17 @@ async def _post_with_rate_limit_retry(
     *,
     headers: dict[str, str],
     json: dict[str, object],
+    reserve_retry: Callable[[], None] | None = None,
 ) -> object:
     request_body = json
     rate_limit_retries = 0
     schema_retries = 0
+    retry_pending = False
     for _ in range(5):
+        if retry_pending:
+            if reserve_retry is not None:
+                reserve_retry()
+            retry_pending = False
         async with client.stream(
             "POST",
             url,
@@ -423,6 +492,7 @@ async def _post_with_rate_limit_retry(
             if status == 429 and rate_limit_retries < 2:
                 await asyncio.sleep(_rate_limit_delay(response, rate_limit_retries))
                 rate_limit_retries += 1
+                retry_pending = True
                 continue
             if status == 400 and schema_retries < 2:
                 try:
@@ -453,6 +523,7 @@ async def _post_with_rate_limit_retry(
                         retry_body["messages"] = retry_messages
                     request_body = retry_body
                     schema_retries += 1
+                    retry_pending = True
                     continue
             response.raise_for_status()
             return await _read_bounded_json(response)
@@ -471,11 +542,68 @@ def _openai_compatible_text(response_json: object) -> str:
     return message["content"]
 
 
+def _json_schema_prompt_instruction(response_format: dict[str, object] | None) -> str:
+    if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+        return ""
+    wrapper = response_format.get("json_schema")
+    schema = wrapper.get("schema") if isinstance(wrapper, dict) else None
+    if not isinstance(schema, dict):
+        return ""
+    serialized = json.dumps(schema, ensure_ascii=True, separators=(",", ":"))
+    return (
+        " Return exactly one JSON object conforming to this JSON Schema. Include every "
+        "required field, add no other properties, and do not include Markdown or commentary. "
+        "The application validates the response against the schema: "
+        f"{serialized}"
+    )
+
+
+def _safe_usage_count(value: object) -> int | None:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < 0
+        or value > 1_000_000_000
+    ):
+        return None
+    return value
+
+
+def _report_usage(
+    response_json: object,
+    callback: Callable[[int | None, int | None], None] | None,
+    *,
+    provider: str,
+) -> None:
+    if callback is None:
+        return
+    if not isinstance(response_json, dict):
+        callback(None, None)
+        return
+    if provider == "ollama-local":
+        input_tokens = response_json.get("prompt_eval_count")
+        output_tokens = response_json.get("eval_count")
+    else:
+        usage = response_json.get("usage")
+        if not isinstance(usage, dict):
+            callback(None, None)
+            return
+    if provider == "anthropic":
+        input_tokens = usage.get("input_tokens")
+        output_tokens = usage.get("output_tokens")
+    elif provider != "ollama-local":
+        input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+    callback(_safe_usage_count(input_tokens), _safe_usage_count(output_tokens))
+
+
 async def generate(
     config: ProviderConfig,
     system: str,
     prompt: str,
     response_format: dict[str, object] | None = None,
+    reserve_retry: Callable[[], None] | None = None,
+    on_usage: Callable[[int | None, int | None], None] | None = None,
 ) -> str:
     if (
         config.requires_external_ticket_consent
@@ -486,8 +614,25 @@ async def generate(
         )
     if not config.live:
         return ""
-    if config.provider == "ollama-local" and not _is_ollama_local_endpoint(
-        config.base_url
+    schema_prompt_instruction = ""
+    if config.provider == "openai-compatible" and response_format:
+        try:
+            host = (urlparse(config.base_url).hostname or "").casefold()
+        except ValueError:
+            host = ""
+        if host not in {"api.openai.com", "api.groq.com"}:
+            schema_prompt_instruction = _json_schema_prompt_instruction(response_format)
+            if schema_prompt_instruction:
+                system = system + schema_prompt_instruction
+    prompt_content_bytes = len(system.encode("utf-8")) + len(prompt.encode("utf-8"))
+    max_input_bytes = configured_model_input_limit_bytes()
+    if prompt_content_bytes > max_input_bytes:
+        raise ProviderError(
+            "Model request exceeded the configured prompt-content size limit; no provider request was sent."
+        )
+    if config.provider == "ollama-local" and not is_ollama_local_endpoint(
+        config.base_url,
+        allow_compose_service=ollama_compose_endpoint_enabled(),
     ):
         raise ProviderError(
             "The ollama-local provider only allows an HTTP loopback endpoint."
@@ -525,6 +670,30 @@ async def generate(
             follow_redirects=False,
         ) as client:
             if config.provider == "ollama-local":
+                ollama_request: dict[str, object] = {
+                    "model": config.model,
+                    "stream": False,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "options": {
+                        "temperature": 0.2,
+                        "num_predict": configured_output_token_limit(),
+                    },
+                }
+                if response_format:
+                    if response_format.get("type") == "json_schema":
+                        schema_wrapper = response_format.get("json_schema")
+                        schema = (
+                            schema_wrapper.get("schema")
+                            if isinstance(schema_wrapper, dict)
+                            else None
+                        )
+                        if isinstance(schema, dict):
+                            ollama_request["format"] = schema
+                    else:
+                        ollama_request["format"] = "json"
                 async with client.stream(
                     "GET",
                     f"{config.base_url.rstrip('/')}/api/tags",
@@ -541,19 +710,30 @@ async def generate(
                         "content-type": "application/json",
                         "Accept-Encoding": "identity",
                     },
-                    json={
-                        "model": config.model,
-                        "stream": False,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "options": {"temperature": 0.2},
-                    },
+                    json=ollama_request,
                 ) as response:
                     response.raise_for_status()
-                    return _ollama_text(await _read_bounded_json(response))
+                    response_json = await _read_bounded_json(response)
+                    _report_usage(response_json, on_usage, provider="ollama-local")
+                    return _ollama_text(response_json)
             if config.provider == "anthropic":
+                anthropic_request: dict[str, object] = {
+                    "model": config.model,
+                    "max_tokens": configured_output_token_limit(),
+                    "system": system,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                if response_format and response_format.get("type") == "json_schema":
+                    schema_wrapper = response_format.get("json_schema")
+                    schema = (
+                        schema_wrapper.get("schema")
+                        if isinstance(schema_wrapper, dict)
+                        else None
+                    )
+                    if isinstance(schema, dict):
+                        anthropic_request["output_config"] = {
+                            "format": {"type": "json_schema", "schema": schema}
+                        }
                 response = await _post_with_rate_limit_retry(
                     client,
                     "https://api.anthropic.com/v1/messages",
@@ -564,13 +744,10 @@ async def generate(
                         ),
                         "content-type": "application/json",
                     },
-                    json={
-                        "model": config.model,
-                        "max_tokens": _model_output_limit(),
-                        "system": system,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
+                    json=anthropic_request,
+                    reserve_retry=reserve_retry,
                 )
+                _report_usage(response, on_usage, provider="anthropic")
                 return _anthropic_text(response)
 
             if config.provider == "openai-compatible" and config.base_url:
@@ -584,31 +761,32 @@ async def generate(
                 }
                 host = (urlparse(config.base_url).hostname or "").casefold()
                 if host == "api.groq.com":
-                    request_body["max_completion_tokens"] = _model_output_limit()
+                    request_body["max_completion_tokens"] = configured_output_token_limit()
                     if config.model.startswith("openai/gpt-oss-"):
                         request_body["reasoning_effort"] = os.getenv(
                             "GROQ_REASONING_EFFORT", "low"
                         )
                         request_body["reasoning_format"] = "hidden"
                 else:
-                    request_body["max_tokens"] = _model_output_limit()
+                    request_body["max_tokens"] = configured_output_token_limit()
                 if response_format:
                     if host == "ollama.com":
-                        messages = request_body.get("messages")
-                        if (
-                            isinstance(messages, list)
-                            and messages
-                            and isinstance(messages[0], dict)
-                        ):
-                            messages[0]["content"] = (
-                                str(messages[0].get("content", ""))
-                                + " Return only one valid JSON object matching the requested fields. "
-                                "Do not add Markdown fences or commentary; the application validates the response."
-                            )
-                    elif (
-                        response_format.get("type") == "json_schema"
-                        and host != "api.groq.com"
-                    ):
+                        if not schema_prompt_instruction:
+                            messages = request_body.get("messages")
+                            if (
+                                isinstance(messages, list)
+                                and messages
+                                and isinstance(messages[0], dict)
+                            ):
+                                messages[0]["content"] = (
+                                    str(messages[0].get("content", ""))
+                                    + " Return only one valid JSON object matching the requested fields. "
+                                    "Do not add Markdown fences or commentary; the application validates the response."
+                                )
+                    elif response_format.get("type") == "json_schema" and host not in {
+                        "api.openai.com",
+                        "api.groq.com",
+                    }:
                         request_body["response_format"] = {"type": "json_object"}
                     else:
                         request_body["response_format"] = response_format
@@ -617,7 +795,9 @@ async def generate(
                     f"{config.base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {config.api_key}"},
                     json=request_body,
+                    reserve_retry=reserve_retry,
                 )
+                _report_usage(response, on_usage, provider="openai-compatible")
                 return _openai_compatible_text(response)
     except (httpx.HTTPError, KeyError, ValueError) as exc:
         raise ProviderError(f"Model request failed: {type(exc).__name__}") from exc

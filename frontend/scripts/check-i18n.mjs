@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ts from 'typescript'
 
-const sourceFiles = ['src/App.tsx', 'src/SetupPanel.tsx', 'src/WorkflowBuilder.tsx']
+const sourceFiles = ['src/App.tsx', 'src/SetupPanel.tsx', 'src/WorkflowBuilder.tsx', 'src/ReviewDevicesPanel.tsx']
 const dictionaryPath = 'src/i18n.ts'
 const controlPlanePath = 'src/control-plane/ControlPlaneApp.tsx'
 const backendErrorSourcePaths = [
@@ -36,8 +36,7 @@ const backendErrorDetails = [
   'Enter the Jira site, account email, service desk ID, queue ID, and API token (or keep the saved token).',
   'Local setup could not be saved. Check that the project folder is writable.',
   'Model endpoint URL is invalid.',
-  'Local Ollama must use an HTTP loopback URL on port 80 or 11434 without a path or credentials.',
-  'Local Ollama endpoint URL is invalid.',
+  'Local Ollama must use HTTP on loopback or the enabled private Compose service at ollama:11434, without a path or credentials.',
   'Jira site, account email, and API token are required.',
   'Jira Cloud URL has an invalid port.',
   'Jira Cloud URL must be an HTTPS site URL without embedded credentials.',

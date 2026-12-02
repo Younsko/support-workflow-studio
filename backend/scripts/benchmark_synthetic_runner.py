@@ -29,6 +29,8 @@ from typing import Any, Self
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "backend"))
 
+from scripts.synthetic_environment import remove_secret_environment
+
 SERVER_START_TIMEOUT_SECONDS = 60
 SERVER_STOP_TIMEOUT_SECONDS = 30
 
@@ -170,6 +172,7 @@ def run_benchmark(request_count: int = 12, client_workers: int = 4) -> dict[str,
         "MODEL_NAME": "Synthetic benchmark model",
         "KNOWLEDGE_PROVIDER": "confluence",
     }
+    removed_secret_environment = remove_secret_environment(os.environ)
     previous_settings = {key: os.environ.get(key) for key in settings}
     previous_globals = {
         "STATE_STORE": main.STATE_STORE,
@@ -225,6 +228,7 @@ def run_benchmark(request_count: int = 12, client_workers: int = 4) -> dict[str,
                     "workflow_content_hash": published.content_hash,
                     "idempotency_key": f"synthetic-benchmark-{index:04d}",
                     "execution_mode": "synthetic_test",
+                    "candidate_count": 1,
                 }
                 for index, case in enumerate(cases)
             ]
@@ -301,6 +305,7 @@ def run_benchmark(request_count: int = 12, client_workers: int = 4) -> dict[str,
                 "workflow_content_hash": published.content_hash,
                 "idempotency_key": "synthetic-benchmark-interrupted-0001",
                 "execution_mode": "synthetic_test",
+                "candidate_count": 1,
             }
             original_record_stage = main._record_published_execution_stage
             interruption = {"injected": False}
@@ -453,6 +458,7 @@ def run_benchmark(request_count: int = 12, client_workers: int = 4) -> dict[str,
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = previous
+        os.environ.update(removed_secret_environment)
         main.STATE_STORE = previous_globals["STATE_STORE"]
         main.CASES = previous_globals["CASES"]
         main.RUNS = previous_globals["RUNS"]

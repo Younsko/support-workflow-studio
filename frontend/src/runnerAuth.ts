@@ -4,8 +4,8 @@ import {
   runnerHandoffNonce,
   type RunnerHandoffBinding,
   type RunnerHandoffCredential,
-} from './runnerHandoff'
-import { buildRunnerPortalUrl } from './control-plane/runnerContinuation'
+} from './runnerHandoff.ts'
+import { buildRunnerPortalUrl } from './control-plane/runnerContinuation.ts'
 
 type LocalAuthConfig = {
   enabled: boolean
@@ -21,13 +21,16 @@ type OidcConfig = {
   audience: string | null
 }
 
-type RunnerIdentity = { email: string; role: string; expires_at: number }
+type RunnerIdentity = { email: string; role: string; expires_at: number; workspace_id?: string; runner_id?: string; member_id?: string }
 
 export type RunnerAuthSnapshot = {
   enabled: boolean
   authenticated: boolean
   email?: string
   role?: string
+  workspaceId?: string
+  runnerId?: string
+  memberId?: string
   workspaceName?: string
   error?: string
   canSwitchAccount?: boolean
@@ -134,7 +137,10 @@ function identitySnapshot(identity: RunnerIdentity): RunnerAuthSnapshot {
   }
   cookieRunnerSession = true
   authenticationRequiredNotified = false
-  return { enabled: true, authenticated: true, email: identity.email, role: identity.role }
+  return {
+    enabled: true, authenticated: true, email: identity.email, role: identity.role,
+    workspaceId: identity.workspace_id, runnerId: identity.runner_id, memberId: identity.member_id,
+  }
 }
 
 export function bootstrapRunnerAuth(): Promise<RunnerAuthSnapshot> {

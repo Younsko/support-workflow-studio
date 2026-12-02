@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -33,7 +35,7 @@ def store() -> PostgresControlPlaneStore:
     value = PostgresControlPlaneStore(dsn, audit_hash_key=TEST_AUDIT_HASH_KEY)
     with value._connect() as connection:
         connection.execute(
-            "TRUNCATE TABLE cp_audit_events, cp_invitations, cp_memberships, cp_workspaces CASCADE"
+            "TRUNCATE TABLE cp_oidc_callback_rate_limits, cp_audit_events, cp_invitations, cp_memberships, cp_workspaces CASCADE"
         )
     return value
 
@@ -70,6 +72,209 @@ def test_runner_credential_match_enforces_overlap_expiry_revocation_and_runner_e
     assert not control_store_module._runner_credential_matches(
         {**runner, "expires_at": now}, "current-hash", now=now
     )
+
+
+def test_control_plane_case_references_are_stable_workspace_scoped_hmacs() -> None:
+    store = object.__new__(PostgresControlPlaneStore)
+    store.audit_hash_key = TEST_AUDIT_HASH_KEY
+
+    reference = store.runner_case_reference("a" * 32, "SUP-4821")
+
+    assert reference.startswith("case:v1:")
+    assert len(reference) == len("case:v1:") + 64
+    assert reference == store.runner_case_reference("a" * 32, "SUP-4821")
+    assert reference != store.runner_case_reference("b" * 32, "SUP-4821")
+    assert "SUP-4821" not in reference
+
+
+def test_legacy_runner_event_scrubber_replaces_raw_case_and_unkeyed_hash() -> None:
+    store = object.__new__(PostgresControlPlaneStore)
+    store.audit_hash_key = TEST_AUDIT_HASH_KEY
+    store._jsonb = Mock(side_effect=lambda value: value)
+    legacy_payload = {
+        "event_id": "a" * 32,
+        "run_id": "run-1",
+        "case_id": "PRIVATE-CASE-9",
+        "event_type": "workflow.started",
+    }
+
+    class Cursor:
+        def fetchall(self):
+            return [
+                {
+                    "workspace_id": "b" * 32,
+                    "runner_id": "c" * 32,
+                    "event_id": "a" * 32,
+                    "case_id": "PRIVATE-CASE-9",
+                    "payload": legacy_payload,
+                }
+            ]
+
+    class Connection:
+        def __init__(self) -> None:
+            self.updates: list[tuple[str, tuple[object, ...]]] = []
+
+        def execute(self, query, params=()):
+            if query.lstrip().startswith("SELECT"):
+                return Cursor()
+            self.updates.append((query, params))
+
+    connection = Connection()
+    store._pseudonymize_legacy_runner_event_cases(connection)
+
+    assert len(connection.updates) == 1
+    query, parameters = connection.updates[0]
+    expected_reference = store.runner_case_reference("b" * 32, "PRIVATE-CASE-9")
+    assert "UPDATE cp_runner_events" in query
+    assert parameters[0] == expected_reference
+    assert parameters[1]["case_id"] == expected_reference
+    assert parameters[2] == store._runner_event_payload_hash(legacy_payload)
+    assert "PRIVATE-CASE-9" not in str(parameters)
+
+
+def test_oidc_callback_rate_limit_is_shared_by_source_and_stores_only_hmac_reference(store) -> None:
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    address = "203.0.113.24"
+    for _ in range(control_store_module._OIDC_CALLBACK_RATE_LIMIT):
+        store.consume_oidc_auth_attempt(address, now=now)
+
+    with pytest.raises(RateLimitExceeded) as blocked:
+        store.consume_oidc_auth_attempt(address, now=now)
+    assert blocked.value.retry_after_seconds == 60
+    assert str(blocked.value) == "Sign-in is temporarily rate limited."
+
+    # A different peer has an independent quota, and the persisted key is
+    # pseudonymous so raw network addresses do not enter the control-plane DB.
+    store.consume_oidc_auth_attempt("203.0.113.25", now=now)
+    expected = control_store_module._oidc_rate_source_reference(
+        TEST_AUDIT_HASH_KEY, address, "callback"
+    )
+    with store._connect() as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT source_reference FROM cp_oidc_callback_rate_limits"
+        ).fetchall()
+    references = {row["source_reference"] for row in rows}
+    assert expected in references
+    assert address not in str(references)
+
+
+def test_oidc_refresh_rate_limit_has_its_own_source_quota(store) -> None:
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    address = "203.0.113.26"
+    for _ in range(control_store_module._OIDC_CALLBACK_RATE_LIMIT):
+        store.consume_oidc_auth_attempt(address, purpose="refresh", now=now)
+
+    with pytest.raises(RateLimitExceeded):
+        store.consume_oidc_auth_attempt(address, purpose="refresh", now=now)
+
+    # Refresh traffic must not consume the independent interactive sign-in quota.
+    store.consume_oidc_auth_attempt(address, purpose="callback", now=now)
+
+
+def test_oidc_rate_limit_source_reference_separates_authentication_purposes() -> None:
+    callback = control_store_module._oidc_rate_source_reference(
+        TEST_AUDIT_HASH_KEY, "203.0.113.26", "callback"
+    )
+    refresh = control_store_module._oidc_rate_source_reference(
+        TEST_AUDIT_HASH_KEY, "203.0.113.26", "refresh"
+    )
+
+    assert callback == control_store_module._oidc_rate_source_reference(
+        TEST_AUDIT_HASH_KEY, "203.0.113.26", "callback"
+    )
+    assert callback != refresh
+
+
+def test_workspace_audit_retention_purges_control_and_runner_metadata(store, owner) -> None:
+    now = datetime.now(UTC)
+    workspace = store.create_workspace(owner, name="Retention Team", slug="retention-team", now=now)
+    workspace_id = str(workspace["id"])
+    token = secrets.token_urlsafe(32)
+    runner = store.create_runner_enrollment(
+        workspace_id, owner, name="Retention runner", token=token,
+        expires_at=now + timedelta(days=30), now=now,
+    )
+    old = now - timedelta(days=31)
+    recent = now - timedelta(days=29)
+    with store._connect() as connection:
+        for event_id, occurred_at in (("old-control-audit", old), ("recent-control-audit", recent)):
+            connection.execute(
+                """INSERT INTO cp_audit_events(
+                    id, workspace_id, actor_subject, event_type, target_type, target_id, occurred_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (event_id, workspace_id, store.audit_subject_reference(owner.subject),
+                 "test.event", "workspace", workspace_id, occurred_at),
+            )
+        for suffix, received_at in (("a", old), ("b", recent)):
+            event_id = suffix * 32
+            connection.execute(
+                """INSERT INTO cp_runner_events(
+                    workspace_id, runner_id, event_id, sequence, run_id, case_id,
+                    event_type, occurred_at, payload, payload_hash, received_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (workspace_id, runner["id"], event_id, 100 if suffix == "a" else 101,
+                 f"run-{suffix}", f"case-{suffix}", "workflow.started", received_at,
+                 store._jsonb({"event_id": event_id}), suffix * 64, received_at),
+            )
+        connection.execute(
+            "UPDATE cp_runners SET last_event_sequence=101 WHERE id=%s",
+            (runner["id"],),
+        )
+
+    result = store.set_audit_retention(workspace_id, owner.subject, 30, now=now)
+    report = store.runner_event_storage_report(workspace_id, owner.subject)
+
+    assert result == {
+        "retention_days": 30,
+        "purged_control_events": 1,
+        "purged_runner_events": 1,
+    }
+    assert report["retention_days"] == 30
+    assert report["row_count"] == 1
+    assert report["control_plane"]["row_count"] >= 2
+    audit = store.list_audit_events(workspace_id, owner.subject)
+    assert "old-control-audit" not in {event["id"] for event in audit}
+    assert "recent-control-audit" in {event["id"] for event in audit}
+    assert "audit.retention_changed" in {event["event_type"] for event in audit}
+
+
+def test_expired_runner_event_replay_is_acknowledged_but_not_reinserted(store, owner) -> None:
+    now = datetime.now(UTC)
+    workspace = store.create_workspace(owner, name="Replay Team", slug="replay-team", now=now)
+    workspace_id = str(workspace["id"])
+    token = secrets.token_urlsafe(32)
+    runner = store.create_runner_enrollment(
+        workspace_id, owner, name="Replay runner", token=token,
+        expires_at=now + timedelta(days=90), now=now,
+    )
+    event = {
+        "sequence": 1,
+        "event_id": "c" * 32,
+        "run_id": "expired-run",
+        "case_id": "expired-case",
+        "event_type": "workflow.started",
+        "occurred_at": now.isoformat(),
+    }
+    assert store.record_runner_events(str(runner["id"]), token, [event], now=now) == [event["event_id"]]
+    retention_cutoff = now + timedelta(days=31)
+    store.set_audit_retention(workspace_id, owner.subject, 30, now=retention_cutoff)
+
+    # Cleanup removes the retained event payload, but the runner sequence
+    # watermark prevents an old outbox retry from becoming a fresh audit row.
+    assert store.record_runner_events(
+        str(runner["id"]), token, [event], now=retention_cutoff
+    ) == [event["event_id"]]
+    with store._connect() as connection:
+        remaining = connection.execute(
+            "SELECT COUNT(*) AS count FROM cp_runner_events WHERE workspace_id=%s",
+            (workspace_id,),
+        ).fetchone()["count"]
+        watermark = connection.execute(
+            "SELECT last_event_sequence FROM cp_runners WHERE id=%s",
+            (runner["id"],),
+        ).fetchone()["last_event_sequence"]
+    assert remaining == 0
+    assert watermark == 1
 
 
 def test_workspace_memberships_are_isolated_and_create_owner_audit(
@@ -552,6 +757,61 @@ def test_only_owner_can_grant_owner_and_last_owner_cannot_be_removed(
     ] == [admin.subject]
 
 
+def test_concurrent_owner_removals_cannot_leave_workspace_without_owner(
+    store, owner
+) -> None:
+    workspace = store.create_workspace(owner, name="Support Team", slug="support-team")
+    workspace_id = str(workspace["id"])
+    second_owner = Principal(
+        subject="oidc|second-owner", email="second-owner@example.test"
+    )
+    invite_token = secrets.token_urlsafe(32)
+    invitation = store.create_invitation(
+        workspace_id,
+        owner,
+        email=second_owner.email,
+        role="Owner",
+        token=invite_token,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    store.redeem_invitation(str(invitation["id"]), invite_token, second_owner)
+    barrier = Barrier(2)
+
+    def remove_other(
+        actor: Principal, target_subject: str
+    ) -> WorkspaceNotFound | None:
+        barrier.wait(timeout=5)
+        try:
+            store.remove_member(workspace_id, target_subject, actor)
+        except WorkspaceNotFound as exc:
+            # The other transaction removed this actor before it acquired the workspace lock.
+            return exc
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(
+            executor.map(
+                lambda args: remove_other(*args),
+                (
+                    (owner, second_owner.subject),
+                    (second_owner, owner.subject),
+                ),
+            )
+        )
+
+    assert sum(outcome is None for outcome in outcomes) == 1
+    remaining = [outcome for outcome in outcomes if outcome is not None]
+    assert len(remaining) == 1
+    assert isinstance(remaining[0], WorkspaceNotFound)
+    with store._connect() as connection:
+        result = connection.execute(
+            "SELECT COUNT(*) AS count FROM cp_memberships "
+            "WHERE workspace_id=%s AND role='Owner'",
+            (workspace_id,),
+        ).fetchone()
+    assert result["count"] == 1
+
+
 def test_runner_enrollment_keeps_only_token_hash_and_revocation_stops_heartbeats(
     store, owner
 ) -> None:
@@ -670,6 +930,72 @@ def test_runner_credential_rotation_overlaps_then_expires_previous_secret(
     }
 
 
+def test_runner_credential_auto_renewal_extends_enrollment_and_retries_idempotently(
+    store, owner
+) -> None:
+    workspace = store.create_workspace(owner, name="Support Team", slug="support-team")
+    workspace_id = str(workspace["id"])
+    now = datetime.now(UTC)
+    old_token = secrets.token_urlsafe(32)
+    new_token = secrets.token_urlsafe(32)
+    runner = store.create_runner_enrollment(
+        workspace_id,
+        owner,
+        name="Auto renewing runner",
+        token=old_token,
+        expires_at=now + timedelta(days=10),
+        now=now,
+    )
+    runner_id = str(runner["id"])
+
+    heartbeat = store.record_runner_heartbeat(runner_id, old_token, now=now)
+    assert heartbeat["credential_renewal_due"] is True
+    renewed = store.renew_runner_credential(
+        runner_id, old_token, new_token, now=now
+    )
+    assert renewed["credential_renewed"] is True
+    assert datetime.fromisoformat(str(renewed["expires_at"])) == now + timedelta(days=90)
+    assert old_token not in repr(renewed)
+    assert new_token not in repr(renewed)
+
+    # The runner can safely retry if the first success response was lost.
+    retried = store.renew_runner_credential(
+        runner_id, old_token, new_token, now=now + timedelta(seconds=2)
+    )
+    assert retried["credential_renewed"] is True
+    assert retried["expires_at"] == renewed["expires_at"]
+    assert store.record_runner_heartbeat(
+        runner_id, new_token, now=now + timedelta(seconds=20)
+    )["credential_renewal_due"] is False
+    with pytest.raises(RunnerCredentialInvalid):
+        store.renew_runner_credential(
+            runner_id, old_token, secrets.token_urlsafe(32), now=now + timedelta(minutes=16)
+        )
+    audit = store.list_audit_events(workspace_id, owner.subject)
+    assert sum(
+        event["event_type"] == "runner.credential_auto_renewed" for event in audit
+    ) == 1
+
+
+def test_runner_credential_auto_renewal_is_not_due_early(store, owner) -> None:
+    workspace = store.create_workspace(owner, name="Support Team", slug="support-team")
+    now = datetime.now(UTC)
+    token = secrets.token_urlsafe(32)
+    proposed = secrets.token_urlsafe(32)
+    runner = store.create_runner_enrollment(
+        str(workspace["id"]), owner, name="Fresh runner", token=token, now=now
+    )
+    result = store.renew_runner_credential(
+        str(runner["id"]), token, proposed, now=now
+    )
+    assert result["credential_renewed"] is False
+    with store._connect() as connection:
+        saved = connection.execute(
+            "SELECT token_hash FROM cp_runners WHERE id=%s", (runner["id"],)
+        ).fetchone()["token_hash"]
+    assert saved == hashlib.sha256(token.encode()).hexdigest()
+
+
 def test_runner_application_url_is_workspace_scoped_and_audited(store, owner) -> None:
     workspace = store.create_workspace(owner, name="Support Team", slug="support-team")
     workspace_id = str(workspace["id"])
@@ -755,11 +1081,84 @@ def test_runner_run_events_are_metadata_only_idempotent_and_workspace_scoped(sto
     assert delivered["source"] == "runner"
     assert delivered["runner_id"] == runner_id
     assert delivered["target_id"] == "run-1"
-    assert delivered["case_id"] == "SUP-1"
+    expected_case_reference = store.runner_case_reference(workspace_id, "SUP-1")
+    assert delivered["case_id"] == expected_case_reference
     assert delivered["actor_role"] == "Approver"
     assert "ticket_body" not in delivered
+    with store._connect() as connection:
+        persisted = connection.execute(
+            """SELECT case_id, payload, payload_hash FROM cp_runner_events
+               WHERE workspace_id=%s AND runner_id=%s AND event_id=%s""",
+            (workspace_id, runner_id, event["event_id"]),
+        ).fetchone()
+    payload = persisted["payload"]
+    assert persisted["case_id"] == expected_case_reference
+    assert payload["case_id"] == expected_case_reference
+    assert "SUP-1" not in str(persisted)
+    assert persisted["payload_hash"] == store._runner_event_payload_hash(event)
     with pytest.raises(RunnerCredentialInvalid):
         store.record_runner_events(runner_id, "x" * 43, [event])
+
+
+def test_legacy_runner_event_migration_scrubs_ticket_ids_and_rekeys_fingerprints(
+    store, owner
+) -> None:
+    now = datetime.now(UTC)
+    workspace = store.create_workspace(owner, name="Migration Team", slug="migration-team", now=now)
+    workspace_id = str(workspace["id"])
+    token = secrets.token_urlsafe(32)
+    runner = store.create_runner_enrollment(
+        workspace_id, owner, name="Migration runner", token=token,
+        expires_at=now + timedelta(days=30), now=now,
+    )
+    runner_id = str(runner["id"])
+    event = {
+        "sequence": 1,
+        "event_id": "d" * 32,
+        "run_id": "migration-run",
+        "case_id": "PRIVATE-LEGACY-CASE",
+        "event_type": "workflow.started",
+        "occurred_at": now.isoformat(),
+    }
+    old_hash = hashlib.sha256(
+        json.dumps(
+            event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    with store._connect() as connection:
+        connection.execute(
+            """INSERT INTO cp_runner_events(
+                workspace_id, runner_id, event_id, sequence, run_id, case_id,
+                event_type, occurred_at, payload, payload_hash, received_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (workspace_id, runner_id, event["event_id"], event["sequence"],
+             event["run_id"], event["case_id"], event["event_type"], now,
+             store._jsonb(event), old_hash, now),
+        )
+        connection.execute(
+            "DELETE FROM control_plane_schema_migrations WHERE version=18"
+        )
+
+    migrated_store = PostgresControlPlaneStore(
+        store.dsn, audit_hash_key=TEST_AUDIT_HASH_KEY
+    )
+    with migrated_store._connect() as connection:
+        persisted = connection.execute(
+            """SELECT case_id, payload, payload_hash FROM cp_runner_events
+               WHERE workspace_id=%s AND runner_id=%s AND event_id=%s""",
+            (workspace_id, runner_id, event["event_id"]),
+        ).fetchone()
+
+    expected = migrated_store.runner_case_reference(
+        workspace_id, "PRIVATE-LEGACY-CASE"
+    )
+    assert persisted["case_id"] == expected
+    assert persisted["payload"]["case_id"] == expected
+    assert "PRIVATE-LEGACY-CASE" not in str(persisted)
+    assert persisted["payload_hash"] == migrated_store._runner_event_payload_hash(event)
+    assert migrated_store.record_runner_events(runner_id, token, [event]) == [
+        event["event_id"]
+    ]
 
 
 def test_runner_event_ingestion_rate_limit_preserves_idempotent_retries(
@@ -1343,6 +1742,53 @@ def test_runner_handoff_expires_and_is_revoked_by_membership_generation_change(
             runner_id=runner_id,
             now=now + timedelta(seconds=3),
         )
+
+
+def test_expired_runner_session_handoffs_are_purged_without_removing_active_grants(
+    store, owner
+) -> None:
+    now = datetime.now(UTC).replace(microsecond=0)
+    workspace = store.create_workspace(owner, name="Support Team", slug="support-team")
+    workspace_id = str(workspace["id"])
+    runner = store.create_runner_enrollment(
+        workspace_id,
+        owner,
+        name="Handoff cleanup runner",
+        token=secrets.token_urlsafe(32),
+        now=now,
+    )
+    runner_id = str(runner["id"])
+    expired_code = secrets.token_urlsafe(32)
+    active_code = secrets.token_urlsafe(32)
+    owner_with_expiry = Principal(
+        subject=owner.subject,
+        email=owner.email,
+        expires_at=int(now.timestamp()) + 3600,
+    )
+    store.create_runner_session_handoff(
+        workspace_id, runner_id, owner_with_expiry, code=expired_code, now=now
+    )
+    store.create_runner_session_handoff(
+        workspace_id, runner_id, owner_with_expiry, code=active_code, now=now
+    )
+    expired_hash = hashlib.sha256(expired_code.encode()).hexdigest()
+    active_hash = hashlib.sha256(active_code.encode()).hexdigest()
+    with store._connect() as connection:
+        connection.execute(
+            """UPDATE cp_runner_session_handoffs
+               SET expires_at=clock_timestamp()-interval '1 second'
+               WHERE token_hash=%s""",
+            (expired_hash,),
+        )
+
+    assert store.purge_expired_runner_session_handoffs() == 1
+    assert store.purge_expired_runner_session_handoffs() == 0
+    with store._connect() as connection:
+        remaining = connection.execute(
+            "SELECT token_hash FROM cp_runner_session_handoffs WHERE workspace_id=%s",
+            (workspace_id,),
+        ).fetchall()
+    assert [row["token_hash"] for row in remaining] == [active_hash]
 
 
 def test_external_write_authorization_rechecks_live_role_and_runner(store, owner) -> None:

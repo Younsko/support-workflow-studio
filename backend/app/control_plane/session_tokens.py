@@ -13,6 +13,7 @@ from time import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..secret_sources import SecretSourceError, read_secret_from_env
 from .auth import Principal
 
 SESSION_TTL_SECONDS = 180
@@ -36,6 +37,15 @@ class SessionTokenInvalid(ValueError):
     """A runner session token is invalid or outside its configured scope."""
 
 
+def _session_signing_private_key_pem() -> str:
+    try:
+        return read_secret_from_env("CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM")
+    except SecretSourceError as exc:
+        raise SessionTokenConfigurationError(
+            "The control-plane session signing private key source is invalid."
+        ) from exc
+
+
 @dataclass(frozen=True, slots=True)
 class SessionSigningConfig:
     issuer: str
@@ -47,7 +57,7 @@ class SessionSigningConfig:
     def from_env(cls) -> SessionSigningConfig:
         issuer = os.getenv("CONTROL_PLANE_SESSION_ISSUER", "").strip()
         key_id = os.getenv("CONTROL_PLANE_SESSION_KEY_ID", "").strip()
-        private_pem = os.getenv("CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM", "")
+        private_pem = _session_signing_private_key_pem()
         previous_raw = os.getenv("CONTROL_PLANE_SESSION_PREVIOUS_PUBLIC_KEYS_JSON", "[]")
         external_oidc_issuer = os.getenv("CONTROL_PLANE_OIDC_ISSUER", "").strip().rstrip("/")
         parsed_issuer = urlsplit(issuer)

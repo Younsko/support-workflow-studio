@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from app.workflow_definitions import (
     WorkflowNode,
     validate_workflow,
 )
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 
@@ -75,24 +77,33 @@ def executable_draft() -> WorkflowDefinition:
     )
 
 
-def routed_executable_draft() -> WorkflowDefinition:
+def routed_executable_draft(*, grouped: bool = False) -> WorkflowDefinition:
     definition = executable_draft()
     nodes = list(definition.nodes)
     agent = nodes.pop(3)
+    levels = ("N1", "N2", "N3", "N3+")
+    agent_by_level = (
+        {"N1": "agent-general", "N2": "agent-general", "N3": "agent-specialist", "N3+": "agent-specialist"}
+        if grouped
+        else {level: f"agent-{level.lower().replace('+', 'plus')}" for level in levels}
+    )
+    levels_by_agent: dict[str, list[str]] = {}
+    for level, agent_id in agent_by_level.items():
+        levels_by_agent.setdefault(agent_id, []).append(level)
     routed_agents = [
         WorkflowNode(
-            id=f"agent-{level.lower().replace('+', 'plus')}",
+            id=agent_id,
             type="ai.agent",
-            name=f"{level} support agent",
+            name=f"{'/'.join(agent_levels)} support agent",
             config={
-                "role": f"{level} support specialist",
-                "instructions": f"Draft a bounded {level} support response from approved sources.",
+                "role": "Support generalist" if grouped and agent_id == "agent-general" else "Senior support specialist",
+                "instructions": f"Draft a bounded {'/'.join(agent_levels)} support response from approved sources.",
                 "provider": "demo",
                 "model_ref": "demo:Synthetic workflow model",
                 "allowed_tools": ["knowledge.search"],
             },
         )
-        for level in ("N1", "N2", "N3", "N3+")
+        for agent_id, agent_levels in levels_by_agent.items()
     ]
     nodes.extend(routed_agents)
     connections = [
@@ -100,21 +111,22 @@ def routed_executable_draft() -> WorkflowDefinition:
         for edge in definition.connections
         if edge.source != agent.id and edge.target != agent.id
     ]
-    for level, routed_agent in zip(("N1", "N2", "N3", "N3+"), routed_agents, strict=True):
-        connections.extend(
-            [
-                WorkflowConnection(
-                    id=f"route-{level}",
-                    source="node-2",
-                    target=routed_agent.id,
-                    condition=f"support_level:{level}",
-                ),
-                WorkflowConnection(
-                    id=f"join-{level}",
-                    source=routed_agent.id,
-                    target="node-4",
-                ),
-            ]
+    for level in levels:
+        connections.append(
+            WorkflowConnection(
+                id=f"route-{level}",
+                source="node-2",
+                target=agent_by_level[level],
+                condition=f"support_level:{level}",
+            )
+        )
+    for routed_agent in routed_agents:
+        connections.append(
+            WorkflowConnection(
+                id=f"join-{routed_agent.id}",
+                source=routed_agent.id,
+                target="node-4",
+            )
         )
     return definition.model_copy(update={"nodes": nodes, "connections": connections})
 
@@ -440,6 +452,32 @@ def test_local_workflow_http_api_saves_validates_and_publishes(
         assert audit.json()[-1]["event_type"] == "draft.forked"
 
 
+def test_local_workflow_http_api_creates_and_lists_multiple_workflows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DB_PATH", str(tmp_path / "multi-workflow.sqlite3"))
+    from app.main import app
+
+    first = executable_draft().model_copy(update={"id": "flow-first", "name": "First workflow"})
+    second = executable_draft().model_copy(update={"id": "flow-second", "name": "Second workflow"})
+    with TestClient(app) as client:
+        for definition in (first, second):
+            response = client.post(
+                "/api/v1/workflows", json={"definition": definition.model_dump(mode="json")}
+            )
+            assert response.status_code == 201
+            assert response.json()["revision"] == 1
+
+        listed = client.get("/api/v1/workflows")
+        assert listed.status_code == 200
+        assert [(item["id"], item["name"], item["draft_version"]) for item in listed.json()] == [
+            ("flow-first", "First workflow", 1),
+            ("flow-second", "Second workflow", 1),
+        ]
+        assert client.get("/api/v1/workflows/flow-first").json()["draft"]["definition"]["name"] == "First workflow"
+        assert client.get("/api/v1/workflows/flow-second").json()["draft"]["definition"]["name"] == "Second workflow"
+
+
 def test_publish_rejects_workflow_the_runner_cannot_execute(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -464,7 +502,7 @@ def test_publish_rejects_workflow_the_runner_cannot_execute(
             json={"definition": definition, "expected_revision": 1},
         )
         assert published.status_code == 409
-        assert "one complete N1/N2/N3/N3+ agent route" in published.json()["detail"]
+        assert "routes that may share agent nodes" in published.json()["detail"]
         bundle = client.get("/api/v1/workflows/flow-support-intake")
         assert bundle.status_code == 200
         assert bundle.json()["published"] == []
@@ -484,6 +522,36 @@ def test_workflow_draft_update_cors_preflight_allows_put() -> None:
 
     assert response.status_code == 200
     assert "PUT" in response.headers["access-control-allow-methods"]
+
+
+def test_legacy_run_route_fails_closed_for_postgres_before_workflow_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from app import main
+    from app.schemas import RunRequest
+    from fastapi import HTTPException
+
+    monkeypatch.delenv("SUPPORT_RUNNER_AUTH_ENABLED", raising=False)
+    monkeypatch.setenv(
+        "SUPPORT_WORKFLOW_DATABASE_URL", "postgresql://runner.invalid/support"
+    )
+    execution_started = False
+
+    async def should_not_execute(_request: RunRequest):
+        nonlocal execution_started
+        execution_started = True
+        raise AssertionError("Legacy workflow execution must be rejected before work starts")
+
+    monkeypatch.setattr(main, "_start_workflow_locked", should_not_execute)
+
+    with pytest.raises(HTTPException) as rejected:
+        asyncio.run(main.start_workflow(RunRequest(case_id="SUP-4825")))
+
+    assert rejected.value.status_code == 410
+    assert "published workflow" in rejected.value.detail
+    assert execution_started is False
 
 
 def test_published_synthetic_workflow_runs_through_approval_and_simulated_publication(
@@ -514,7 +582,7 @@ def test_published_synthetic_workflow_runs_through_approval_and_simulated_public
 
     monkeypatch.setattr(main, "create_itsm_adapter", no_external_itsm)
 
-    definition = executable_draft()
+    definition = executable_draft().model_copy(update={"id": "flow-custom-support"})
     nodes = list(definition.nodes)
     nodes[0] = nodes[0].model_copy(
         update={"config": {"connection_ref": "synthetic-ticket-source"}}
@@ -529,6 +597,9 @@ def test_published_synthetic_workflow_runs_through_approval_and_simulated_public
                 "operation": "simulate_only",
             }
         }
+    )
+    nodes[5] = nodes[5].model_copy(
+        update={"config": {"required_role": "Admin"}}
     )
     definition = definition.model_copy(update={"nodes": nodes})
 
@@ -552,22 +623,53 @@ def test_published_synthetic_workflow_runs_through_approval_and_simulated_public
         assert published.status_code == 200
         content_hash = published.json()["content_hash"]
 
-        executed = client.post(
-            f"/api/v1/workflows/{definition.id}/runs",
-            json={
-                "case_id": "SUP-4825",
-                "workflow_version": 1,
-                "workflow_content_hash": content_hash,
-                "idempotency_key": "synthetic-e2e-run-1",
-                "execution_mode": "synthetic_test",
-                "candidate_count": 1,
-            },
+        run_payload = {
+            "case_id": "SUP-4825",
+            "workflow_version": 1,
+            "workflow_content_hash": content_hash,
+            "idempotency_key": "synthetic-e2e-run-1",
+            "execution_mode": "synthetic_test",
+            "candidate_count": 1,
+        }
+        run_path = f"/api/v1/workflows/{definition.id}/runs"
+        excessive_sample = client.post(
+            run_path,
+            json={**run_payload, "candidate_count": 2},
         )
+        assert excessive_sample.status_code == 422
+        executed = client.post(run_path, json=run_payload)
         assert executed.status_code == 201, executed.text
         run = executed.json()
         assert run["execution_mode"] == "synthetic_test"
         assert run["workflow_content_hash"] == content_hash
         assert run["status"] == "awaiting_human"
+        assert run["approval_required_role"] == "Admin"
+
+        # Model a stale cache while the persisted result remains authoritative.
+        main.RUNS[run["id"]] = main.RUNS[run["id"]].model_copy(
+            update={"status": "failed", "draft": "stale process-local result"}
+        )
+        replayed = client.post(run_path, json=run_payload)
+        assert replayed.status_code == 201, replayed.text
+        assert replayed.json()["id"] == run["id"]
+        assert replayed.json()["status"] == "awaiting_human"
+        assert replayed.json()["draft"] == run["draft"]
+        assert replayed.json()["approval_required_role"] == "Admin"
+
+        from app.main import _decide_locked
+        from app.schemas import DecisionRequest
+
+        with pytest.raises(HTTPException) as rejected_actor:
+            asyncio.run(
+                _decide_locked(
+                    run["id"],
+                    DecisionRequest(
+                        decision="approve", expected_version=run["approval_version"]
+                    ),
+                    actor_metadata={"actor_id": "approver-1", "actor_role": "Approver"},
+                )
+            )
+        assert rejected_actor.value.status_code == 403
 
         premature_publication = client.post(
             f"/api/workflows/{run['id']}/simulate-publication"
@@ -588,9 +690,16 @@ def test_published_synthetic_workflow_runs_through_approval_and_simulated_public
         assert simulated.status_code == 200
         assert simulated.json()["simulated"] is True
         assert simulated.json()["external_write"] is False
+        events = client.get(f"/api/v1/runs/{run['id']}/events")
+        assert events.status_code == 200
+        assert [event["event_type"] for event in events.json()] == [
+            "workflow.started",
+            "decision.approved",
+            "publish.simulated",
+        ]
 
 
-def test_routed_synthetic_workflow_selects_one_agent_and_keeps_human_gates(
+def test_grouped_routed_synthetic_workflow_selects_agent_and_keeps_human_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app import main, workflow_api
@@ -617,7 +726,7 @@ def test_routed_synthetic_workflow_selects_one_agent_and_keeps_human_gates(
         raise AssertionError("Routed synthetic workflow must not contact an ITSM adapter")
 
     monkeypatch.setattr(main, "create_itsm_adapter", no_external_itsm)
-    definition = routed_executable_draft()
+    definition = routed_executable_draft(grouped=True)
     nodes = list(definition.nodes)
     nodes[0] = nodes[0].model_copy(
         update={"config": {"connection_ref": "synthetic-ticket-source"}}
@@ -659,9 +768,10 @@ def test_routed_synthetic_workflow_selects_one_agent_and_keeps_human_gates(
         content_hash = published.json()["content_hash"]
 
         selected_agent_by_case = {
-            "SUP-4825": ("N1", "agent-n1"),
-            "SUP-4828": ("N3", "agent-n3"),
-            "SUP-4826": ("N3+", "agent-n3plus"),
+            "SUP-4825": ("N1", "agent-general"),
+            "SUP-4821": ("N2", "agent-general"),
+            "SUP-4828": ("N3", "agent-specialist"),
+            "SUP-4826": ("N3+", "agent-specialist"),
         }
         for index, (case_id, (support_level, selected_agent)) in enumerate(selected_agent_by_case.items()):
             run_response = client.post(
@@ -681,10 +791,161 @@ def test_routed_synthetic_workflow_selects_one_agent_and_keeps_human_gates(
             assert run["workflow_node_ids"].count(selected_agent) == 1
             assert len(
                 set(run["workflow_node_ids"]) & {
-                    "agent-n1", "agent-n2", "agent-n3", "agent-n3plus",
+                    "agent-general", "agent-specialist",
                 }
             ) == 1
             assert run["support_level"] == support_level
 
             premature = client.post(f"/api/workflows/{run['id']}/simulate-publication")
             assert premature.status_code == 409
+
+
+def test_jira_auto_intake_runs_the_selected_published_workflow(monkeypatch, tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app import main, workflow_api
+    from app.schemas import CaseRecord
+    from app.store import LocalStore
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("MODEL_PROVIDER", "demo")
+    monkeypatch.setenv("MODEL_NAME", "Synthetic workflow model")
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL", "")
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DB_PATH", str(tmp_path / "runtime.sqlite3"))
+    monkeypatch.setenv("SUPPORT_RUNNER_AUTH_ENABLED", "false")
+    monkeypatch.setenv("PRIVATE_LOCAL_MODE", "false")
+    monkeypatch.setenv("JSM_BASE_URL", "https://demo.atlassian.net")
+    monkeypatch.setenv("JSM_USER_EMAIL", "agent@example.com")
+    monkeypatch.setenv("JSM_API_TOKEN", "synthetic-jira-token")
+    monkeypatch.setenv("JSM_SERVICE_DESK_ID", "1")
+    monkeypatch.setenv("JSM_QUEUE_ID", "2")
+    monkeypatch.setenv("JSM_AUTO_TRIAGE_NEW_TICKETS", "true")
+    monkeypatch.setenv("JSM_AUTO_TRIAGE_WORKFLOW_ID", "flow-auto-selected")
+    monkeypatch.setenv("KNOWLEDGE_PROVIDER", "local")
+    monkeypatch.setenv("KNOWLEDGE_DIR", str(Path(__file__).with_name("fixtures") / "knowledge"))
+    monkeypatch.setattr(main, "knowledge_status", lambda: {
+        "mode": "local", "configured": True, "available": True,
+        "source_count": 1, "message": "Synthetic approved source.",
+    })
+
+    registry = WorkflowRegistry(tmp_path / "workflow-registry.sqlite3")
+    monkeypatch.setattr(workflow_api, "configured_workflow_registry", lambda: registry)
+    monkeypatch.setattr(main, "configured_workflow_registry", lambda: registry)
+    store = LocalStore(tmp_path / "runtime.sqlite3")
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "CASES", {})
+    monkeypatch.setattr(main, "RUNS", {})
+    monkeypatch.setattr(main, "SETUP_VALIDATION_STATE", {})
+    monkeypatch.setattr(main, "_setup_readiness", lambda *_args: {"can_activate_auto_intake": True})
+
+    async def idle_monitor(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(main, "_jira_monitor_loop", idle_monitor)
+
+    definition = executable_draft().model_copy(update={"id": "flow-auto-selected"})
+    with TestClient(main.app) as test_client:
+        created = test_client.post("/api/v1/workflows", json={"definition": definition.model_dump(mode="json")})
+        assert created.status_code == 201, created.text
+        saved = created.json()["definition"]
+        published_response = test_client.post(
+            f"/api/v1/workflows/{definition.id}/publish",
+            json={"definition": saved, "expected_revision": 1},
+        )
+        assert published_response.status_code == 200, published_response.text
+        content_hash = published_response.json()["content_hash"]
+
+        sample = test_client.post("/api/cases", json={
+            "title": "Synthetic VPN access question",
+            "requester": "Synthetic Requester",
+            "body": "A synthetic user cannot connect to the company VPN.",
+            "impact": "One synthetic user",
+        })
+        assert sample.status_code == 201, sample.text
+        synthetic = test_client.post(
+            f"/api/v1/workflows/{definition.id}/runs",
+            json={
+                "case_id": sample.json()["id"],
+                "workflow_version": 1,
+                "workflow_content_hash": content_hash,
+                "idempotency_key": "auto-intake-readiness-sample",
+                "execution_mode": "synthetic_test",
+                "candidate_count": 1,
+            },
+        )
+        assert synthetic.status_code == 201, synthetic.text
+        assert synthetic.json()["status"] == "awaiting_human"
+
+    # TestClient shutdown clears process globals; restore the same durable store
+    # before driving the monitor directly below.
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "CASES", {})
+    monkeypatch.setattr(main, "RUNS", {})
+
+    created_at = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
+    ticket = CaseRecord(
+        id="AUTO-JSM-1", external_key="AUTO-JSM-1", source="jira-service-management",
+        title="Synthetic VPN access question", requester="Synthetic Requester",
+        channel="Jira Service Management", created_at=created_at, priority="Normal",
+        category="Connectivity", status="Open",
+        body="A synthetic user cannot connect to the company VPN.", impact="One synthetic user",
+    )
+    queue: list[CaseRecord] = []
+
+    class FakeJira:
+        async def list_queue_cases(self, limit=50, start=0):
+            return list(queue) if start == 0 else []
+
+        async def get_request_details(self, issue_key):
+            assert issue_key == "AUTO-JSM-1"
+            return {
+                "summary": ticket.title, "description": ticket.body,
+                "status": "Open", "status_category": "NEW",
+            }
+
+    monkeypatch.setattr(main, "create_itsm_adapter", lambda *_args, **_kwargs: FakeJira())
+    monkeypatch.setattr(main, "JIRA_SEEN_KEYS", set())
+    monkeypatch.setattr(main, "JIRA_PENDING_TRIAGE_ATTEMPTS", {})
+    monkeypatch.setattr(main, "JIRA_LOCAL_TAGS", {})
+    monkeypatch.setattr(main, "JIRA_MONITOR_BASELINED", False)
+    monkeypatch.setattr(main, "JIRA_MONITOR_BASELINE_AT", None)
+    monkeypatch.setattr(main, "JIRA_AUTO_TRIAGE_BASELINE_AT", None)
+    monkeypatch.setattr(main, "JIRA_AUTO_TRIAGE_WAS_ENABLED", False)
+    monkeypatch.setattr(main, "JIRA_MONITOR_LOCK", asyncio.Lock())
+    main.JIRA_MONITOR_STATE.update(
+        enabled=False, last_poll_at=None, last_error=None, new_cases_seen=0,
+        auto_triaged_count=0, auto_triage_deferred=0, retry_pending_count=0,
+        page_cap_reached=False, auto_triage_enabled=False,
+    )
+
+    asyncio.run(main._poll_jira_once())
+    queue.append(ticket)
+    asyncio.run(main._poll_jira_once())
+
+    stored_runs = store.load_runs()
+    matching_runs = [run for run in stored_runs.values() if run.case_id == ticket.id]
+    assert matching_runs, {"monitor": main.JIRA_MONITOR_STATE, "run_cases": [run.case_id for run in stored_runs.values()]}
+    run = matching_runs[0]
+    assert run.workflow_id == definition.id
+    assert run.workflow_version == 1
+    assert run.workflow_content_hash == content_hash
+    assert run.status == "awaiting_human"
+    assert run.ticket_comment_published is False
+    assert "node-5" in run.workflow_node_ids
+    assert run.workflow_node_statuses["node-5"] == "pending"
+    assert run.workflow_node_statuses["node-6"] == "pending"
+    with store._connect() as connection:
+        claim = connection.execute(
+            "SELECT state FROM auto_triage_claims WHERE workspace_id=? AND case_id=?",
+            (store.workspace_id, ticket.id),
+        ).fetchone()
+        published_claim = connection.execute(
+            "SELECT state, workflow_id, workflow_version FROM published_run_claims "
+            "WHERE workspace_id=? AND case_id=?",
+            (store.workspace_id, ticket.id),
+        ).fetchone()
+    assert claim is not None and claim["state"] == "completed"
+    assert published_claim is not None
+    assert published_claim["state"] == "completed"
+    assert published_claim["workflow_id"] == definition.id
+    assert published_claim["workflow_version"] == 1

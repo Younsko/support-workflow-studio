@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ from pathlib import Path
 
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
 _DATABASE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
+_SHA256 = re.compile(r"^[a-fA-F0-9]{64}$")
 _EMPTY_TARGET_SQL = """
 SELECT CASE
   WHEN current_database() = '{database}'
@@ -146,6 +148,7 @@ def restore_postgres_backup(
     expected_database: str,
     archive_path: Path,
     *,
+    expected_sha256: str = "",
     confirm_empty_target: bool = False,
     confirm_trusted_archive: bool = False,
 ) -> str:
@@ -163,6 +166,8 @@ def restore_postgres_backup(
         raise ValueError("A valid libpq target service name is required.")
     if not _DATABASE_NAME.fullmatch(expected_database):
         raise ValueError("A valid expected target database name is required.")
+    if not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256):
+        raise ValueError("A valid expected archive SHA-256 is required.")
 
     expanded_archive = archive_path.expanduser()
     if expanded_archive.is_symlink():
@@ -171,6 +176,8 @@ def restore_postgres_backup(
     if not archive.is_file():
         raise ValueError("The PostgreSQL archive must be a regular file.")
     archive_checksum = _sha256(archive)
+    if not hmac.compare_digest(archive_checksum, expected_sha256.lower()):
+        raise RuntimeError("The archive SHA-256 did not match; no restore was started.")
 
     pg_restore = shutil.which("pg_restore")
     psql = shutil.which("psql")
@@ -246,6 +253,7 @@ def _parser() -> argparse.ArgumentParser:
     restore.add_argument("archive", type=Path)
     restore.add_argument("--service", required=True, help="Configured target libpq service name; never a DSN.")
     restore.add_argument("--expected-database", required=True, help="Database name required by the target preflight.")
+    restore.add_argument("--expected-sha256", required=True, help="SHA-256 recorded separately when the trusted archive was created.")
     restore.add_argument(
         "--confirm-empty-target",
         action="store_true",
@@ -271,6 +279,7 @@ def main() -> int:
                 args.service,
                 args.expected_database,
                 args.archive,
+                expected_sha256=args.expected_sha256,
                 confirm_empty_target=args.confirm_empty_target,
                 confirm_trusted_archive=args.confirm_trusted_archive,
             )

@@ -384,3 +384,55 @@ def test_publish_rejects_a_route_that_bypasses_human_approval() -> None:
 
     with pytest.raises(ValueError, match="approval_bypass"):
         publish_workflow(workflow)
+
+
+def test_workflow_rejects_a_route_that_bypasses_independent_verification() -> None:
+    workflow = valid_workflow()
+    connections = [
+        *workflow.connections,
+        WorkflowConnection(id="skip-verifier", source="agent", target="approve"),
+    ]
+    workflow = workflow.model_copy(update={"connections": connections})
+
+    assert "verifier_bypass" in {issue.code for issue in validate_workflow(workflow)}
+
+
+def test_workflow_rejects_multiple_human_approval_checkpoints() -> None:
+    workflow = valid_workflow()
+    extra_approval = WorkflowNode(
+        id="approve-extra",
+        type="review.human_approval",
+        name="Second approval",
+    )
+    workflow = workflow.model_copy(update={
+        "nodes": [*workflow.nodes, extra_approval],
+        "connections": [
+            *workflow.connections,
+            WorkflowConnection(id="e7", source="verify", target="approve-extra"),
+        ],
+    })
+
+    assert "multiple_human_approval_nodes" in {
+        issue.code for issue in validate_workflow(workflow)
+    }
+
+
+def test_workflow_rejects_multiple_external_publication_checkpoints() -> None:
+    workflow = valid_workflow()
+    extra_publish = WorkflowNode(
+        id="publish-extra",
+        type="itsm.publish",
+        name="Second publication",
+        config={"connection_ref": "jsm-main", "operation": "public_reply"},
+    )
+    workflow = workflow.model_copy(update={
+        "nodes": [*workflow.nodes, extra_publish],
+        "connections": [
+            *workflow.connections,
+            WorkflowConnection(id="e7", source="approve", target="publish-extra"),
+        ],
+    })
+
+    assert "multiple_publish_nodes" in {
+        issue.code for issue in validate_workflow(workflow)
+    }

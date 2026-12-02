@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,8 +12,14 @@ from app.postgres_store import PostgresStore
 from app.schemas import WorkflowResult
 from app.store import (
     LOCAL_WORKSPACE_ID,
+    MAX_REVIEW_ENVELOPE_REQUESTS_PER_MINUTE,
+    ContentPurgeRestoreBlocked,
+    ReviewEnvelopeRateLimitExceeded,
     WorkspaceModelCallQuotaExceeded,
+    _insert_case_purge_tombstone,
     configured_store,
+    decode_run_page_cursor,
+    runner_case_reference,
 )
 
 
@@ -26,15 +33,218 @@ def store() -> PostgresStore:
     with value._connect() as connection:
         connection.execute(
             """TRUNCATE TABLE cases, runs, published_run_claims,
-                workflow_execution_steps, private_run_checkpoints, ticket_reply_claims,
+                workflow_execution_steps, workflow_node_events, private_run_checkpoints, ticket_reply_claims,
                 run_event_outbox, run_events,
                 monitor_state, runner_identity, runner_bindings, auto_triage_claims,
                 monitor_cycle_claims, setup_validation_checks, setup_model_validation_drafts,
                 workspace_model_usage,
                 content_retention_policies, content_retention_policy_events,
+                content_purge_tombstones,
+                configuration_audit_events,
+                review_devices, review_device_bootstrap_tokens, review_envelope_requests,
                 workspace_scope_adoptions RESTART IDENTITY CASCADE"""
         )
     return value
+
+
+def test_postgres_run_metrics_snapshot_aggregates_without_loading_payloads(
+    store: PostgresStore,
+) -> None:
+    run = WorkflowResult(
+        id="RUN-METRICS-PG",
+        case_id="CASE-METRICS-PG",
+        status="approved",
+        provider_mode="live",
+        model_name="Synthetic model",
+        started_at=datetime.now(UTC).isoformat(),
+        elapsed_ms=250,
+        score=9.5,
+        rounds=1,
+        model_calls=2,
+        model_input_tokens=13,
+        model_output_tokens=8,
+        model_usage_unreported_attempts=1,
+        human_edited=True,
+        ticket_comment_published=True,
+        execution_mode="synthetic_test",
+        workflow_id="FLOW-METRICS-PG",
+        workflow_version=2,
+        workflow_content_hash="f" * 64,
+        candidate_count=1,
+        category="Connectivity",
+        urgency="normal",
+        confidence=1.0,
+        evidence=[],
+        plan=[],
+        draft="Synthetic draft",
+        reviewer_findings=[],
+        stages=[],
+    )
+    store.save_run(run)
+    store.save_case(demo_cases()[0].model_copy(update={
+        "id": "CASE-PAGE-PG",
+        "title": "Synthetic account access",
+    }))
+    with store._connect() as connection:
+        connection.execute(
+            "UPDATE runs SET payload=payload-'model_usage_unreported_attempts' WHERE id=%s",
+            (run.id,),
+        )
+
+    snapshot = store.load_run_metrics_snapshot()
+
+    assert snapshot.workflow_runs == 1
+    assert snapshot.live_model_runs == 1
+    assert snapshot.live_model_calls == 2
+    assert snapshot.live_model_input_tokens == 13
+    assert snapshot.live_model_output_tokens == 8
+    assert snapshot.live_model_usage_unreported_attempts == 2
+    assert snapshot.drafts_passing_gate == 1
+    assert snapshot.reviewer_approved_runs == 1
+    assert snapshot.reviewer_edited_runs == 1
+    assert snapshot.reviewer_rejected_runs == 0
+    assert snapshot.public_replies_published == 1
+    assert snapshot.median_triage_ms == 250
+    assert store.has_run_for_case("CASE-METRICS-PG") is True
+    assert store.has_run_for_case("CASE-MISSING-PG") is False
+    assert [
+        (item.case_id, item.category, item.confidence)
+        for item in store.load_latest_product_signal_candidates()
+    ] == [("CASE-METRICS-PG", "Connectivity", 1.0)]
+    page = store.load_cases_page(
+        limit=10, query="account access", fallback_cases=demo_cases()
+    )
+    assert [item.id for item in page.items] == ["CASE-PAGE-PG"]
+    assert page.next_cursor is None
+    assert store.load_cases_by_ids(["CASE-PAGE-PG"]).keys() == {"CASE-PAGE-PG"}
+    assert store.load_case_metrics_snapshot(demo_cases()).total_cases == (
+        1 + len(demo_cases())
+    )
+    store.save_run(WorkflowResult(
+        id="RUN-METRICS-READY-PG", case_id="CASE-METRICS-READY-PG",
+        status="awaiting_human", provider_mode="demo", model_name="Synthetic",
+        started_at=datetime.now(UTC).isoformat(), elapsed_ms=0, score=9.0,
+        rounds=1, candidate_count=1, category="Access", urgency="normal",
+        confidence=0.9, evidence=[], plan=[], draft="Synthetic reviewed draft.",
+        reviewer_findings=[], stages=[], execution_mode="synthetic_test",
+        workflow_id="FLOW-METRICS-PG", workflow_version=2,
+        workflow_content_hash="f" * 64,
+    ))
+    assert store.has_ready_synthetic_workflow_run(
+        "FLOW-METRICS-PG", 2, "f" * 64
+    ) is True
+
+
+def test_postgres_configuration_audit_is_workspace_scoped_and_redacted(
+    store: PostgresStore,
+) -> None:
+    store.workspace_id = "a" * 32
+    other_workspace = PostgresStore(store.dsn)
+    other_workspace.workspace_id = "b" * 32
+
+    event = store.append_configuration_audit_event(
+        ["jira", "model"], {"actor_id": "c" * 64, "actor_role": "Owner"}
+    )
+
+    assert store.list_configuration_audit_events() == [event]
+    assert other_workspace.list_configuration_audit_events() == []
+
+
+def test_postgres_review_device_registry_bootstraps_approves_and_revokes(store: PostgresStore) -> None:
+    workspace_id = "a" * 32
+    runner_id = "b" * 32
+    owner_id = "c" * 64
+    member_id = "d" * 64
+    owner_device = "10000000-0000-4000-8000-000000000001"
+    member_device = "10000000-0000-4000-8000-000000000002"
+    now = datetime.now(UTC).replace(microsecond=0)
+    expiry = now + timedelta(minutes=5)
+    key = "A" * 87
+    store.bind_runner_identity(workspace_id, runner_id)
+
+    store.create_review_device_bootstrap_token(
+        runner_id=runner_id, token="one-time-bootstrap-token-value-123456",
+        created_at=now, expires_at=now + timedelta(minutes=10),
+    )
+    bootstrapped = store.bootstrap_review_device(
+        runner_id=runner_id, token="one-time-bootstrap-token-value-123456",
+        member_id=owner_id, device_id=owner_device, request_id="1" * 32,
+        ecdh_public_key=key, signing_public_key=key,
+        created_at=now, expires_at=expiry, actor_role="Owner",
+    )
+    assert bootstrapped["status"] == "approved"
+    pending = store.enroll_review_device(
+        runner_id=runner_id, member_id=member_id, device_id=member_device,
+        request_id="2" * 32, ecdh_public_key=key, signing_public_key=key,
+        created_at=now, expires_at=expiry, actor_role="Viewer",
+    )
+    assert pending["status"] == "pending"
+    approved = store.approve_review_device(
+        runner_id=runner_id, device_id=member_device, request_id="2" * 32,
+        approver_device_id=owner_device, approver_member_id=owner_id,
+        approver_role="Admin", now=now,
+    )
+    assert approved["status"] == "approved"
+    revoked = store.revoke_review_device(
+        runner_id=runner_id, device_id=member_device,
+        actor_member_id=member_id, actor_role="Viewer", now=now,
+    )
+    assert revoked["status"] == "revoked"
+    assert store.get_review_device(runner_id=runner_id, device_id=owner_device)["member_id"] == owner_id
+
+
+@pytest.mark.parametrize("status", ["awaiting_human", "approved", "edited"])
+def test_postgres_review_envelope_request_ids_are_replay_safe(
+    store: PostgresStore, status: str
+) -> None:
+    runner_id = "b" * 32
+    store.bind_runner_identity("a" * 32, runner_id)
+    now = datetime.now(UTC)
+    member_id = "c" * 64
+    device_id = "10000000-0000-4000-8000-000000000001"
+    store.create_review_device_bootstrap_token(
+        runner_id=runner_id, token="review-envelope-test-bootstrap-token",
+        created_at=now, expires_at=now + timedelta(minutes=10),
+    )
+    store.bootstrap_review_device(
+        runner_id=runner_id, token="review-envelope-test-bootstrap-token",
+        member_id=member_id, device_id=device_id, request_id="e" * 32,
+        ecdh_public_key="A" * 87, signing_public_key="A" * 87,
+        created_at=now, expires_at=now + timedelta(minutes=20), actor_role="Owner",
+    )
+    store.save_run(WorkflowResult(
+        id="c" * 32, case_id="SUP-4821", status=status,
+        provider_mode="demo", model_name="Synthetic", started_at=now.isoformat(),
+        elapsed_ms=0, source_snapshot_hash="a" * 64, approval_version=2,
+        score=9.2, rounds=1, candidate_count=1, category="Access",
+        urgency="normal", confidence=0.9, evidence=[], plan=[], draft="Synthetic reply.",
+        reviewer_findings=[], stages=[],
+    ))
+    binding = {
+        "runner_id": runner_id,
+        "member_id": member_id,
+        "device_id": device_id,
+        "run_id": "c" * 32,
+        "request_id": "d" * 32,
+        "approval_version": 2,
+        "source_snapshot_hash": "a" * 64,
+        "expires_at": now + timedelta(seconds=90),
+        "now": now,
+    }
+
+    assert store.claim_review_envelope_request(**binding)
+    assert not store.claim_review_envelope_request(**binding)
+    for index in range(1, MAX_REVIEW_ENVELOPE_REQUESTS_PER_MINUTE):
+        assert store.claim_review_envelope_request(
+            **{**binding, "request_id": f"{index:032x}"}
+        )
+    with pytest.raises(ReviewEnvelopeRateLimitExceeded):
+        store.claim_review_envelope_request(
+            **{**binding, "request_id": f"{MAX_REVIEW_ENVELOPE_REQUESTS_PER_MINUTE:032x}"}
+        )
+    assert sorted(event["changed_scopes"][0] for event in store.list_configuration_audit_events()) == sorted([
+        "review.device.bootstrapped",
+    ])
 
 
 def test_postgres_setup_validation_proofs_are_workspace_scoped(store: PostgresStore) -> None:
@@ -118,6 +328,110 @@ def _run(run_id: str, case_id: str) -> WorkflowResult:
     )
 
 
+def test_postgres_run_history_pages_are_stable_across_equal_timestamps(
+    store: PostgresStore,
+) -> None:
+    baseline = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    for run_id, minute in (
+        ("RUN-PG-A", 1),
+        ("RUN-PG-B", 2),
+        ("RUN-PG-C", 2),
+        ("RUN-PG-OLD", 0),
+    ):
+        store.save_run(_run(run_id, f"CASE-{run_id}").model_copy(update={
+            "started_at": (baseline + timedelta(minutes=minute)).isoformat(),
+        }))
+    with store._connect() as connection:
+        connection.execute(
+            "UPDATE runs SET started_at=NULL WHERE workspace_id=%s AND id=%s",
+            (store.workspace_id, "RUN-PG-OLD"),
+        )
+
+    first = store.load_runs_page(limit=2)
+    assert [item.id for item in first.items] == ["RUN-PG-C", "RUN-PG-B"]
+    assert first.next_cursor is not None
+    after_started_at, after_id = decode_run_page_cursor(first.next_cursor)
+    second = store.load_runs_page(
+        limit=2,
+        after_started_at=after_started_at,
+        after_id=after_id,
+    )
+    assert [item.id for item in second.items] == ["RUN-PG-A", "RUN-PG-OLD"]
+    assert second.next_cursor is None
+    filtered = store.load_runs_page(limit=10, case_id="CASE-RUN-PG-OLD")
+    assert [item.id for item in filtered.items] == ["RUN-PG-OLD"]
+
+
+def test_postgres_purge_tombstone_blocks_new_runs_and_checkpoint_recovery(
+    store: PostgresStore, monkeypatch
+) -> None:
+    key = "runner-audit-key-for-purge-tombstone-tests-32-bytes"
+    monkeypatch.setenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", key)
+    run = _run("RUN-PG-PURGED-CASE", "CASE-PG-PURGED-CASE")
+    now = datetime.now(UTC)
+    claim = store.claim_published_run(
+        idempotency_key="request-pg-purged-case",
+        proposed_run_id=run.id,
+        case_id=run.case_id,
+        workflow_id="support-intake",
+        workflow_version=1,
+        workflow_content_hash="a" * 64,
+        request_fingerprint="b" * 64,
+        lease_owner="worker-pg-purge-test",
+        now=now,
+    )
+    assert claim["state"] == "acquired"
+
+    with store._connect() as connection:
+        _insert_case_purge_tombstone(
+            connection,
+            workspace_id=store.workspace_id,
+            case_id=run.case_id,
+            key=key.encode(),
+            policy_version=1,
+            purged_at=now,
+            placeholder="%s",
+        )
+
+    with pytest.raises(ContentPurgeRestoreBlocked, match="cannot be restored"):
+        store.claim_published_run(
+            idempotency_key="new-request-pg-purged-case",
+            proposed_run_id="RUN-PG-PURGED-CASE-2",
+            case_id=run.case_id,
+            workflow_id="support-intake",
+            workflow_version=1,
+            workflow_content_hash="a" * 64,
+            request_fingerprint="c" * 64,
+            lease_owner="worker-pg-purge-test-2",
+            now=now,
+        )
+    with pytest.raises(ContentPurgeRestoreBlocked, match="cannot be restored"):
+        store.save_run(run)
+    with pytest.raises(ContentPurgeRestoreBlocked, match="cannot be restored"):
+        store.checkpoint_published_run_step(
+            idempotency_key="request-pg-purged-case",
+            lease_owner="worker-pg-purge-test",
+            run_id=run.id,
+            attempt=int(claim["attempt"]),
+            ordinal=0,
+            stage_id="triage",
+            status="complete",
+            elapsed_ms=1,
+            recorded_at=now,
+        )
+
+    assert run.id not in store.load_runs()
+    with store._connect() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) AS count FROM workflow_execution_steps WHERE workspace_id=%s AND run_id=%s",
+            (store.workspace_id, run.id),
+        ).fetchone()["count"] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) AS count FROM private_run_checkpoints WHERE workspace_id=%s AND run_id=%s",
+            (store.workspace_id, run.id),
+        ).fetchone()["count"] == 0
+
+
 def _claim(store: PostgresStore, *, now: datetime, owner: str = "worker-one") -> dict[str, object]:
     return store.claim_published_run(
         idempotency_key="request-001",
@@ -199,7 +513,7 @@ def test_postgres_schema_is_repeatable_and_cases_runs_survive_reopen(store: Post
         versions = connection.execute(
             "SELECT version FROM support_schema_migrations ORDER BY version"
         ).fetchall()
-    assert [row["version"] for row in versions] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row["version"] for row in versions] == list(range(1, 11))
 
 
 def test_postgres_retention_metadata_is_indexed_and_preserves_pending_approval(
@@ -245,12 +559,16 @@ def test_postgres_retention_metadata_is_indexed_and_preserves_pending_approval(
     assert pending_row["started_at"] is not None
     assert pending_row["terminal_at"] is None
     assert rejected_row["terminal_at"] is not None
-    assert {"cases_retention_closed", "cases_retention_created", "runs_retention_terminal"} <= indexes
+    assert {
+        "cases_retention_closed", "cases_retention_created", "runs_retention_terminal",
+        "runs_by_case_latest",
+    } <= indexes
 
 
 def test_postgres_retention_preview_is_aggregate_only_and_workspace_scoped(
-    store: PostgresStore,
+    store: PostgresStore, monkeypatch,
 ) -> None:
+    monkeypatch.delenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", raising=False)
     store.bind_runner_identity("5" * 32, "6" * 32)
     now = datetime.now(UTC)
     old = now - timedelta(days=120)
@@ -263,6 +581,7 @@ def test_postgres_retention_preview_is_aggregate_only_and_workspace_scoped(
                     "id": case_id,
                     "title": "PRIVATE POSTGRES PREVIEW TITLE",
                     "body": "PRIVATE POSTGRES PREVIEW BODY",
+                    "status": "Resolved",
                     "closed_at": closed_at,
                 }
             )
@@ -274,6 +593,28 @@ def test_postgres_retention_preview_is_aggregate_only_and_workspace_scoped(
     save_case("CASE-PG-ACTIVE", old)
     save_case("CASE-PG-AUDIT", old)
     save_case("CASE-PG-OLD-RUN", old)
+    store.save_case(
+        base_case.model_copy(
+            update={
+                "id": "CASE-PG-REOPENED",
+                "title": "PRIVATE POSTGRES PREVIEW TITLE",
+                "body": "PRIVATE POSTGRES PREVIEW BODY",
+                "status": "Reopened",
+                "closed_at": old,
+            }
+        )
+    )
+    store.save_case(
+        base_case.model_copy(
+            update={
+                "id": "CASE-PG-UNKNOWN-STATE",
+                "title": "PRIVATE POSTGRES PREVIEW TITLE",
+                "body": "PRIVATE POSTGRES PREVIEW BODY",
+                "status": "Awaiting QA",
+                "closed_at": old,
+            }
+        )
+    )
 
     pending = _run("RUN-PG-PENDING-PREVIEW", "CASE-PG-PENDING")
     store.save_run(pending)
@@ -294,11 +635,13 @@ def test_postgres_retention_preview_is_aggregate_only_and_workspace_scoped(
     preview = store.preview_content_retention(90, now)
 
     assert preview["tickets"]["eligible"] == 2
-    assert preview["tickets"]["protected"] == 3
-    assert preview["tickets"]["unclassifiable"] == 1
+    assert preview["tickets"]["protected"] == 4
+    assert preview["tickets"]["unclassifiable"] == 2
     assert preview["runs"]["eligible"] == 1
     assert preview["runs"]["protected"] == 1
     assert preview["runs"]["unclassifiable"] == 0
+    assert preview["tickets"]["reasons"]["source_ticket_not_closed"] == 1
+    assert preview["tickets"]["reasons"]["source_ticket_state_unrecognized"] == 1
     assert "PRIVATE POSTGRES PREVIEW TITLE" not in repr(preview)
     assert "PRIVATE POSTGRES PREVIEW BODY" not in repr(preview)
     other_workspace = PostgresStore(store.dsn)
@@ -306,6 +649,97 @@ def test_postgres_retention_preview_is_aggregate_only_and_workspace_scoped(
     other_preview = other_workspace.preview_content_retention(90, now)
     assert other_preview["tickets"]["eligible"] == 0
     assert other_preview["runs"]["eligible"] == 0
+
+
+def test_postgres_retention_preview_accepts_hmac_audit_refs_only_with_the_stable_key(
+    store: PostgresStore, monkeypatch,
+) -> None:
+    audit_key = "runner-audit-key-for-retention-tests-32-bytes"
+    monkeypatch.setenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", audit_key)
+    store.bind_runner_identity("5" * 32, "6" * 32)
+    now = datetime.now(UTC)
+    old = now - timedelta(days=120)
+    case = demo_cases()[0].model_copy(
+        update={
+            "id": "CASE-PG-HMAC-RETENTION",
+            "title": "Synthetic closed request",
+            "body": "Synthetic body",
+            "status": "Resolved",
+            "closed_at": old,
+        }
+    )
+    store.save_case(case)
+    store.append_run_event("RUN-PG-HMAC-RETENTION", case.id, "workflow.started", {})
+
+    with store._connect() as connection:
+        persisted_reference = connection.execute(
+            "SELECT case_id FROM run_events WHERE workspace_id=%s AND run_id=%s",
+            (store.workspace_id, "RUN-PG-HMAC-RETENTION"),
+        ).fetchone()["case_id"]
+    expected_reference = runner_case_reference(
+        audit_key.encode("utf-8"), store.workspace_id, case.id
+    )
+    assert persisted_reference == expected_reference
+    assert case.id not in persisted_reference
+    assert store.preview_content_retention(90, now)["tickets"]["eligible"] == 1
+
+    monkeypatch.delenv("SUPPORT_RUNNER_AUDIT_HASH_KEY")
+    without_key = store.preview_content_retention(90, now)
+    assert without_key["tickets"]["protected"] == 1
+    assert without_key["tickets"]["reasons"]["audit_reference_key_unavailable"] == 1
+
+
+def test_postgres_store_migrates_legacy_audit_case_ids_when_stable_key_is_configured(
+    store: PostgresStore, monkeypatch,
+) -> None:
+    monkeypatch.delenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", raising=False)
+    store.bind_runner_identity("5" * 32, "6" * 32)
+    case_id = "CASE-PG-LEGACY-AUDIT"
+    store.save_case(demo_cases()[0].model_copy(update={
+        "id": case_id,
+        "title": "Synthetic legacy audit case",
+        "body": "Synthetic body",
+    }))
+    store.append_run_event("RUN-PG-LEGACY-AUDIT", case_id, "workflow.started", {})
+    previously_hashed_case_id = "CASE-PG-PREVIOUSLY-HASHED"
+    store.save_case(demo_cases()[0].model_copy(update={
+        "id": previously_hashed_case_id,
+        "title": "Synthetic prior HMAC case",
+        "body": "Synthetic body",
+    }))
+    store.append_run_event(
+        "RUN-PG-PREVIOUSLY-HASHED", previously_hashed_case_id, "workflow.started", {}
+    )
+
+    audit_key = "runner-audit-key-for-retention-tests-32-bytes"
+    prior_hmac = runner_case_reference(
+        audit_key.encode("utf-8"), store.workspace_id, previously_hashed_case_id
+    )
+    with store._connect() as connection:
+        connection.execute(
+            "UPDATE run_events SET case_id=%s WHERE workspace_id=%s AND run_id=%s",
+            (prior_hmac, store.workspace_id, "RUN-PG-PREVIOUSLY-HASHED"),
+        )
+    monkeypatch.setenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", audit_key)
+    PostgresStore(store.dsn)
+
+    with store._connect() as connection:
+        rows = {
+            str(row["run_id"]): row
+            for row in connection.execute(
+                "SELECT run_id,case_id,case_ref_version FROM run_events WHERE workspace_id=%s AND run_id IN (%s,%s)",
+                (store.workspace_id, "RUN-PG-LEGACY-AUDIT", "RUN-PG-PREVIOUSLY-HASHED"),
+            ).fetchall()
+        }
+    migrated = rows["RUN-PG-LEGACY-AUDIT"]
+    assert migrated["case_id"] == runner_case_reference(
+        audit_key.encode("utf-8"), store.workspace_id, case_id
+    )
+    assert migrated["case_ref_version"] == 1
+    assert case_id not in migrated["case_id"]
+    preserved = rows["RUN-PG-PREVIOUSLY-HASHED"]
+    assert preserved["case_id"] == prior_hmac
+    assert preserved["case_ref_version"] == 1
 
 
 def test_postgres_retention_metadata_report_is_workspace_scoped_and_content_free(
@@ -576,6 +1010,18 @@ def test_postgres_runtime_rows_are_scoped_across_shared_workspace_database(
             status="complete",
             elapsed_ms=1,
         )
+        scoped_store.record_workflow_node_event(
+            run_id="RUN-SHARED-001",
+            attempt=1,
+            sequence=0,
+            node_id="triage",
+            node_type="support.triage",
+            status="completed",
+            reason_code=None,
+            output_size_bytes=32,
+            output_sha256="f" * 64,
+            recorded_at=datetime.now(UTC),
+        )
         scoped_store.append_run_event(
             "RUN-SHARED-001", case_one.id, "workflow.started"
         )
@@ -589,6 +1035,8 @@ def test_postgres_runtime_rows_are_scoped_across_shared_workspace_database(
 
     assert len(workspace_one.list_execution_steps("RUN-SHARED-001")) == 1
     assert len(workspace_two.list_execution_steps("RUN-SHARED-001")) == 1
+    assert len(workspace_one.list_workflow_node_events("RUN-SHARED-001")) == 1
+    assert len(workspace_two.list_workflow_node_events("RUN-SHARED-001")) == 1
     event_one = workspace_one.list_run_events("RUN-SHARED-001")[0]
     event_two = workspace_two.list_run_events("RUN-SHARED-001")[0]
     assert event_one["event_id"] != event_two["event_id"]
@@ -849,6 +1297,307 @@ def test_postgres_jira_monitor_cycle_is_single_owner_and_scheduled_per_workspace
     )["state"] == "acquired"
 
 
+def test_postgres_manual_itsm_sync_lease_shares_jira_poll_claim_and_scopes_workspaces(
+    store: PostgresStore,
+) -> None:
+    first = store
+    second = PostgresStore(store.dsn)
+    other_workspace = PostgresStore(store.dsn)
+    first.bind_runner_identity("1" * 32, "2" * 32)
+    second.bind_runner_identity("1" * 32, "3" * 32)
+    other_workspace.bind_runner_identity("4" * 32, "5" * 32)
+    now = datetime.now(UTC)
+
+    assert first.claim_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-one",
+        now=now,
+    )["state"] == "acquired"
+    assert second.claim_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-two",
+        now=now,
+    )["state"] == "busy"
+    assert second.claim_jira_monitor_cycle(
+        lease_owner="poller-blocked",
+        now=now,
+        interval_seconds=60,
+    )["state"] == "busy"
+    assert second.renew_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-two",
+        now=now,
+    ) is False
+    assert first.renew_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-one",
+        now=now,
+    ) is True
+    assert first.release_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-one",
+    ) is True
+
+    assert second.claim_jira_monitor_cycle(
+        lease_owner="poller-next",
+        now=now,
+        interval_seconds=60,
+    )["state"] == "acquired"
+    assert first.claim_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-during-schedule",
+        now=now,
+    )["state"] == "busy"
+    assert second.finish_jira_monitor_cycle(
+        lease_owner="poller-next",
+        now=now,
+        interval_seconds=60,
+    ) is True
+
+    assert first.claim_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="manual-while-not-due",
+        now=now,
+    )["state"] == "acquired"
+    assert other_workspace.claim_manual_itsm_sync(
+        provider_id="jira-service-management",
+        lease_owner="other-workspace",
+        now=now,
+    )["state"] == "acquired"
+    assert second.claim_manual_itsm_sync(
+        provider_id="servicenow",
+        lease_owner="servicenow-one",
+        now=now,
+    )["state"] == "acquired"
+    assert first.claim_manual_itsm_sync(
+        provider_id="servicenow",
+        lease_owner="servicenow-two",
+        now=now,
+    )["state"] == "busy"
+
+
+def test_postgres_monitor_status_write_preserves_checkpoint_and_workspace_scope(
+    store: PostgresStore,
+) -> None:
+    store.bind_runner_identity("a" * 32, "b" * 32)
+    store.save_monitor_state(
+        {
+            "seen_keys": ["JSM-KEEP"],
+            "pending_attempts": {"JSM-KEEP": 2},
+            "monitor_baselined": True,
+        }
+    )
+    store.save_monitor_status(
+        {
+            "enabled": False,
+            "last_error": "credentials unavailable",
+            "retry_pending_count": 1,
+        }
+    )
+
+    other_workspace = PostgresStore(store.dsn)
+    other_workspace.bind_runner_identity("c" * 32, "d" * 32)
+    other_workspace.save_monitor_status({"enabled": True})
+
+    assert store.load_monitor_state() == {
+        "seen_keys": ["JSM-KEEP"],
+        "pending_attempts": {"JSM-KEEP": 2},
+        "monitor_baselined": True,
+        "monitor_status": {
+            "enabled": False,
+            "last_error": "credentials unavailable",
+            "retry_pending_count": 1,
+        },
+    }
+    assert other_workspace.load_monitor_state() == {"monitor_status": {"enabled": True}}
+
+
+def test_postgres_runner_heartbeat_status_is_shared_and_workspace_scoped(
+    store: PostgresStore,
+) -> None:
+    store.bind_runner_identity("1" * 32, "2" * 32)
+    other_worker = PostgresStore(store.dsn)
+    other_worker.bind_runner_identity(store.workspace_id, "3" * 32)
+    other_workspace = PostgresStore(store.dsn)
+    other_workspace.bind_runner_identity("d" * 32, "e" * 32)
+    status = {
+        "enabled": True,
+        "status": "healthy",
+        "last_attempt_at": "2026-12-01T10:00:00+00:00",
+        "last_success_at": "2026-12-01T10:00:00+00:00",
+        "interval_seconds": 60,
+        "last_error": None,
+    }
+
+    store.save_runner_status("heartbeat", status)
+
+    assert other_worker.load_runner_status("heartbeat") == status
+    assert other_workspace.load_runner_status("heartbeat") == {}
+
+
+def test_postgres_concurrent_jira_tags_survive_source_case_refresh(
+    store: PostgresStore,
+) -> None:
+    first_worker = store
+    second_worker = PostgresStore(store.dsn)
+    case = demo_cases()[0].model_copy(
+        update={"id": "JSM-PG-TAG-RACE", "tags": ["network"]}
+    )
+    first_worker.save_case(case)
+    source_refresh = case.model_copy(update={"title": "Refreshed by Jira"})
+
+    def perform(operation: tuple[str, str | int]) -> None:
+        kind, value = operation
+        if kind == "tag":
+            target = first_worker if value == "studio-triage-retry-pending" else second_worker
+            target.update_jira_triage_tag(case.id, str(value), True)
+        else:
+            second_worker.save_case(source_refresh)
+
+    operations: list[tuple[str, str | int]] = [
+        operation
+        for index in range(16)
+        for operation in (
+            ("tag", "studio-triage-retry-pending"),
+            ("refresh", index),
+            ("tag", "studio-triage-failed"),
+            ("refresh", index),
+        )
+    ]
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        list(workers.map(perform, operations))
+
+    stored = first_worker.load_case(case.id)
+    assert stored is not None
+    assert stored.title == "Refreshed by Jira"
+    assert stored.tags == [
+        "network",
+        "studio-triage-failed",
+        "studio-triage-retry-pending",
+    ]
+
+    first_worker.update_jira_triage_tag(case.id, "studio-triage-retry-pending", False)
+    second_worker.save_case(source_refresh)
+    stored_after_clear = first_worker.load_case(case.id)
+    assert stored_after_clear is not None
+    assert stored_after_clear.tags == ["network", "studio-triage-failed"]
+
+
+def test_postgres_periodic_task_claim_coordinates_heartbeat_workers(
+    store: PostgresStore,
+) -> None:
+    first = store
+    second = PostgresStore(store.dsn)
+    now = datetime.now(UTC)
+
+    assert first.claim_periodic_task(
+        task_id="runner-heartbeat",
+        lease_owner="worker-one",
+        now=now,
+        interval_seconds=60,
+        lease_seconds=15,
+    )["state"] == "acquired"
+    assert second.claim_periodic_task(
+        task_id="runner-heartbeat",
+        lease_owner="worker-two",
+        now=now,
+        interval_seconds=60,
+        lease_seconds=15,
+    )["state"] == "busy"
+    assert first.finish_periodic_task(
+        task_id="runner-heartbeat",
+        lease_owner="worker-one",
+        now=now,
+        interval_seconds=60,
+    ) is True
+    assert second.claim_periodic_task(
+        task_id="runner-heartbeat",
+        lease_owner="worker-two",
+        now=now,
+        interval_seconds=60,
+        lease_seconds=15,
+    )["state"] == "not_due"
+    assert first.claim_periodic_task(
+        task_id="runner-heartbeat-crash",
+        lease_owner="worker-one",
+        now=now,
+        interval_seconds=60,
+        lease_seconds=15,
+    )["state"] == "acquired"
+    with store._connect() as connection:
+        connection.execute(
+            "UPDATE monitor_cycle_claims SET lease_until=clock_timestamp() - INTERVAL '1 second' "
+            "WHERE workspace_id=%s AND id='runner-heartbeat-crash'",
+            (store.workspace_id,),
+        )
+    assert second.claim_periodic_task(
+        task_id="runner-heartbeat-crash",
+        lease_owner="worker-two",
+        now=now,
+        interval_seconds=60,
+        lease_seconds=15,
+    )["state"] == "not_due"
+
+
+def test_postgres_configuration_audit_and_checkpoint_retention_rollback_together(
+    store: PostgresStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    updated_at = now - timedelta(hours=2)
+    existing_expiry = updated_at + timedelta(hours=24)
+    run_id = "RUN-RETENTION-ATOMIC"
+    with store._connect() as connection:
+        connection.execute(
+            """INSERT INTO private_run_checkpoints(
+                   workspace_id, run_id, stage_id, binding_fingerprint,
+                   source_snapshot_hash, payload, updated_at, expires_at
+               ) VALUES (%s, %s, 'design', %s, %s, %s, %s, %s)""",
+            (
+                store.workspace_id,
+                run_id,
+                "c" * 64,
+                "d" * 64,
+                store._jsonb({}),
+                updated_at,
+                existing_expiry,
+            ),
+        )
+
+    def fail_jsonb(_value: object) -> object:
+        raise RuntimeError("synthetic audit serialization failure")
+
+    monkeypatch.setattr(store, "_jsonb", fail_jsonb)
+    with pytest.raises(RuntimeError, match="synthetic audit serialization failure"):
+        store.append_configuration_audit_event(["retention"], retention_hours=1)
+
+    with store._connect() as connection:
+        checkpoint_after_failure = connection.execute(
+            "SELECT expires_at FROM private_run_checkpoints WHERE workspace_id=%s AND run_id=%s",
+            (store.workspace_id, run_id),
+        ).fetchone()
+        failed_audit_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM configuration_audit_events WHERE workspace_id=%s",
+            (store.workspace_id,),
+        ).fetchone()["count"]
+    assert checkpoint_after_failure["expires_at"] == existing_expiry
+    assert failed_audit_count == 0
+
+    monkeypatch.undo()
+    store.append_configuration_audit_event(["retention"], retention_hours=1)
+    with store._connect() as connection:
+        remaining_checkpoint_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM private_run_checkpoints WHERE workspace_id=%s AND run_id=%s",
+            (store.workspace_id, run_id),
+        ).fetchone()["count"]
+        audit_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM configuration_audit_events WHERE workspace_id=%s",
+            (store.workspace_id,),
+        ).fetchone()["count"]
+    assert remaining_checkpoint_count == 0
+    assert audit_count == 1
+
+
 def test_postgres_legacy_runner_rows_are_adopted_once_by_original_workspace(
     store: PostgresStore,
 ) -> None:
@@ -858,7 +1607,7 @@ def test_postgres_legacy_runner_rows_are_adopted_once_by_original_workspace(
     with store._connect() as connection:
         connection.execute(
             """DROP TABLE IF EXISTS support_schema_migrations, cases, runs,
-                published_run_claims, model_review_claims, workflow_execution_steps,
+                published_run_claims, model_review_claims, workflow_execution_steps, workflow_node_events,
                 private_run_checkpoints, run_events, run_event_outbox, monitor_state,
                 ticket_reply_claims, runner_identity, runner_bindings,
                 content_retention_policies, content_retention_policy_events,
@@ -980,6 +1729,46 @@ def test_postgres_ticket_reply_attempt_and_audit_are_saved_with_claim(
     assert [event["event_type"] for event in store.list_run_events(run.id)] == [
         "publish.attempted"
     ]
+
+
+def test_postgres_ticket_reply_claim_cannot_resurrect_a_missing_durable_run(
+    store: PostgresStore,
+) -> None:
+    run = _run("RUN-PG-MISSING-PUBLISH", "CASE-PG-MISSING-PUBLISH")
+    run.status = "approved"
+    run.approval_version = 1
+    store.save_run(run)
+    attempted = run.model_copy(deep=True)
+    attempted.ticket_comment_outcome = "unknown"
+    audit_event = (
+        run.id,
+        run.case_id,
+        "publish.attempted",
+        {"outcome": "unknown"},
+    )
+    with store._connect() as connection:
+        connection.execute(
+            "DELETE FROM runs WHERE workspace_id=%s AND id=%s",
+            (store.workspace_id, run.id),
+        )
+
+    with pytest.raises(ValueError, match="durable workflow run.*missing"):
+        store.claim_ticket_reply(
+            run_id=run.id,
+            case_id=run.case_id,
+            request_fingerprint="e" * 64,
+            now=datetime.now(UTC),
+            run=attempted,
+            audit_event=audit_event,
+        )
+
+    assert store.load_run(run.id) is None
+    assert store.get_ticket_reply_claim(
+        run_id=run.id,
+        case_id=run.case_id,
+        request_fingerprint="e" * 64,
+    ) is None
+    assert store.list_run_events(run.id) == []
 
 
 def test_postgres_late_publish_outcome_cannot_overwrite_a_newer_success(
@@ -1116,6 +1905,46 @@ def test_postgres_step_checkpoint_renews_lease_and_fences_old_owner(
     assert len(steps) == 1
     assert steps[0]["attempt"] == 2
     assert steps[0]["stage_id"] == "intake"
+
+
+def test_postgres_published_runs_serialize_across_keys_for_one_case(
+    store: PostgresStore,
+) -> None:
+    now = datetime.now(UTC)
+    contenders = 8
+    barrier = threading.Barrier(contenders)
+
+    def claim(index: int) -> dict[str, object]:
+        barrier.wait(timeout=5)
+        return store.claim_published_run(
+            idempotency_key=f"request-same-case-{index}",
+            proposed_run_id=f"RUN-SAMECASE{index:02d}",
+            case_id="JSM-123",
+            workflow_id="support-intake",
+            workflow_version=2,
+            workflow_content_hash=f"{'abcdef12'[index]}" * 64,
+            request_fingerprint=f"{'12345678'[index]}" * 64,
+            lease_owner=f"case-worker-{index}",
+            now=now,
+        )
+
+    with ThreadPoolExecutor(max_workers=contenders) as executor:
+        claims = list(executor.map(claim, range(contenders)))
+    unrelated = store.claim_published_run(
+        idempotency_key="request-other-case",
+        proposed_run_id="RUN-OTHERCASE",
+        case_id="JSM-124",
+        workflow_id="support-intake",
+        workflow_version=2,
+        workflow_content_hash="e" * 64,
+        request_fingerprint="f" * 64,
+        lease_owner="case-third",
+        now=now,
+    )
+
+    assert sum(result["state"] == "acquired" for result in claims) == 1
+    assert sum(result["state"] == "case_in_progress" for result in claims) == contenders - 1
+    assert unrelated["state"] == "acquired"
 
 
 def test_postgres_private_run_checkpoint_is_binding_scoped_and_not_in_step_listing(

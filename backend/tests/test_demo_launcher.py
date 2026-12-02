@@ -106,6 +106,8 @@ def test_demo_launcher_clears_inherited_connections_and_uses_local_state(
             "KNOWLEDGE_DIR": "C:/private/knowledge",
             "SUPPORT_CONTROL_PLANE_RUNNER_TOKEN": "synthetic-runner-token",
             "SUPPORT_RUNNER_AUDIT_HASH_KEY": "synthetic-audit-secret",
+            "GITHUB_TOKEN": "synthetic-github-token",
+            "AWS_SESSION_TOKEN": "synthetic-aws-session-token",
         },
         use_saved_settings=False,
     )
@@ -131,6 +133,8 @@ def test_demo_launcher_clears_inherited_connections_and_uses_local_state(
     assert environment["CONFLUENCE_API_TOKEN"] == ""
     assert environment["KNOWLEDGE_DIR"] == ""
     assert environment["SUPPORT_CONTROL_PLANE_RUNNER_TOKEN"] == ""
+    assert "GITHUB_TOKEN" not in environment
+    assert "AWS_SESSION_TOKEN" not in environment
     assert environment["SUPPORT_WORKFLOW_DATABASE_URL"] == ""
     assert environment["SUPPORT_RUNNER_AUTH_ENABLED"] == "false"
     assert Path(environment["SUPPORT_WORKFLOW_DB_PATH"]) == state_directory / "state.sqlite3"
@@ -237,3 +241,64 @@ def test_demo_launcher_profile_serves_only_synthetic_cases(
     assert cases.status_code == 200
     assert cases.json()
     assert all(case["source"] == "demo" for case in cases.json())
+
+
+def test_synthetic_workflow_smoke_is_repeatable_on_the_same_store(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    environment, _ = build_demo_environment(
+        tmp_path,
+        {},
+        use_saved_settings=False,
+        state_directory=tmp_path / ".local" / "demo",
+    )
+    for name in (
+        "MODEL_PROVIDER",
+        "MODEL_API_KEY",
+        "MODEL_BASE_URL",
+        "GROQ_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OLLAMA_API_KEY",
+        "ALLOW_EXTERNAL_TICKET_INFERENCE",
+        "PRIVATE_LOCAL_MODE",
+        "SUPPORT_WORKFLOW_DATABASE_URL",
+        "SUPPORT_WORKFLOW_DB_PATH",
+        "SUPPORT_WORKFLOW_ENV_PATH",
+        "SUPPORT_RUNNER_AUTH_ENABLED",
+        "JSM_BASE_URL",
+        "JSM_API_TOKEN",
+        "SERVICENOW_BASE_URL",
+        "SERVICENOW_CLIENT_SECRET",
+        "CONFLUENCE_BASE_URL",
+        "CONFLUENCE_API_TOKEN",
+    ):
+        monkeypatch.setenv(name, environment[name])
+
+    import scripts.smoke_demo_workflow as smoke
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    run_case_ids: list[str] = []
+    with TestClient(app) as client:
+        def request_json(
+            base_url: str,
+            path: str,
+            *,
+            method: str = "GET",
+            body: object | None = None,
+            expected: int = 200,
+        ) -> object:
+            response = client.request(method, path, json=body)
+            assert response.status_code == expected, response.text
+            if method == "POST" and path.endswith("/runs"):
+                assert isinstance(body, dict)
+                run_case_ids.append(str(body["case_id"]))
+            return response.json()
+
+        monkeypatch.setattr(smoke, "request_json", request_json)
+        smoke.run_smoke("http://testserver")
+        smoke.run_smoke("http://testserver")
+
+    assert len(run_case_ids) == 2
+    assert len(set(run_case_ids)) == 2
+    assert capsys.readouterr().out.count("Packaged runner smoke passed") == 2

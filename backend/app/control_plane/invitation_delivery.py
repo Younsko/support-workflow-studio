@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from email.message import EmailMessage
 from urllib.parse import urlencode, urlsplit
 
+from ..secret_sources import SecretSourceError, read_secret_from_env
+
 
 class InvitationDeliveryConfigurationError(RuntimeError):
     """Invitation email is partially configured or unsafe."""
@@ -39,7 +41,13 @@ class InvitationDeliveryConfig:
             "CONTROL_PLANE_SMTP_USERNAME",
             "CONTROL_PLANE_SMTP_PASSWORD",
         )
-        values = {name: os.getenv(name, "").strip() for name in names}
+        values = {name: os.getenv(name, "").strip() for name in names[:-1]}
+        try:
+            values[names[-1]] = read_secret_from_env(names[-1])
+        except SecretSourceError as exc:
+            raise InvitationDeliveryConfigurationError(
+                "Invitation email password source is unavailable or invalid."
+            ) from exc
         if not any(values.values()):
             return None
         if not all(values[name] for name in names[:3]):

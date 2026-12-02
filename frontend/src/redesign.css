@@ -164,6 +164,9 @@ h1 { color: #172934; font-size: 25px; font-weight: 650; letter-spacing: -.45px; 
 .case-row p, .case-row-bottom, .queue-footer { color: #5e737c; }
 .case-status { border-radius: 4px; background: #edf2f3; color: #49616a; }
 .case-status.escalated { background: #fff2e4; color: #9a5b1f; }
+.run-history { display: flex; flex: 0 1 36%; flex-direction: column; min-height: 150px; border-top: 1px solid #e0e7e9; padding-top: 10px; }
+.run-history .run-history-list { display: flex; flex: 1; min-height: 0; overflow-y: auto; }
+.run-history-row { flex: 0 0 auto; }
 .ticket-header { border-color: #e0e7e9; }
 .ticket-meta { color: #5e737c; }
 .ticket-header h2 { color: #1d3642; font-family: inherit; font-size: 18px; font-weight: 650; letter-spacing: -.25px; }

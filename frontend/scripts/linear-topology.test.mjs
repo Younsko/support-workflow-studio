@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
-
-const source = readFileSync(new URL('../src/linearTopology.ts', import.meta.url), 'utf8')
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', compiled)(module, module.exports)
-const { buildStarterConnections, supportedStarterNodeOrder } = module.exports
+import {
+  addableStarterNodeTypes,
+  buildStarterConnections,
+  routingModeForAgentCount,
+  supportedStarterNodeOrder,
+} from '../src/linearTopology.ts'
 
 const types = [
   'ticket.trigger',
@@ -53,6 +49,36 @@ function makeRoutedGraph() {
   }
 }
 
+function makeGroupedRoutedGraph() {
+  const base = makeGraph()
+  const general = { id: 'agent-general', type: 'ai.agent' }
+  const specialist = { id: 'agent-specialist', type: 'ai.agent' }
+  const nodes = [...base.nodes.slice(0, 3), general, specialist, ...base.nodes.slice(4)]
+  const knowledge = nodes.find((node) => node.type === 'knowledge.search')
+  const verifier = nodes.find((node) => node.type === 'review.verify')
+  const routeByLevel = new Map([
+    ['N1', general], ['N2', general], ['N3', specialist], ['N3+', specialist],
+  ])
+  return {
+    trigger_node_id: nodes[0].id,
+    nodes,
+    connections: [
+      ...nodes.slice(1, 3).map((node, index) => ({
+        id: `prefix-${index}`, source: nodes[index].id, target: node.id,
+      })),
+      ...[...routeByLevel].map(([level, agent]) => ({
+        id: `route-${level}`, source: knowledge.id, target: agent.id, condition: `support_level:${level}`,
+      })),
+      ...[general, specialist].map((agent) => ({
+        id: `join-${agent.id}`, source: agent.id, target: verifier.id,
+      })),
+      ...nodes.slice(nodes.indexOf(verifier) + 1).map((node, index) => ({
+        id: `suffix-${index}`, source: nodes[nodes.indexOf(verifier) + index].id, target: node.id,
+      })),
+    ],
+  }
+}
+
 test('accepts the exact supported starter topology', () => {
   const graph = makeGraph()
   assert.deepEqual(supportedStarterNodeOrder(graph), graph.nodes.map((node) => node.id))
@@ -78,6 +104,19 @@ test('accepts the single optional normalization node only after the trigger', ()
   ])
 })
 
+test('builds a normalization fan-out that rejoins before deterministic triage', () => {
+  const graph = makeGraph({ normalize: true })
+  const connections = buildStarterConnections(graph.nodes)
+  assert.ok(connections)
+  assert.deepEqual(connections.slice(0, 4).map(({ source, target }) => [source, target]), [
+    ['node-0', 'node-1'],
+    ['node-0', 'node-2'],
+    ['node-1', 'node-2'],
+    ['node-2', 'node-3'],
+  ])
+  assert.deepEqual(supportedStarterNodeOrder({ ...graph, connections }), graph.nodes.map((node) => node.id))
+})
+
 test('accepts the complete N1/N2/N3/N3+ route and returns agents in route order', () => {
   const graph = makeRoutedGraph()
   const expected = ['node-0', 'node-1', 'node-2', 'agent-N1', 'agent-N2', 'agent-N3', 'agent-N3+', 'node-4', 'node-5', 'node-6']
@@ -90,7 +129,7 @@ test('serializes four conditional agent paths that rejoin before verification', 
   const graph = makeRoutedGraph()
   const connections = buildStarterConnections(graph.nodes.map((node) => ({
     ...node,
-    routeLevel: node.type === 'ai.agent' ? node.id.replace('agent-', '') : undefined,
+    routeLevels: node.type === 'ai.agent' ? [node.id.replace('agent-', '')] : undefined,
   })))
   assert.ok(connections)
   assert.deepEqual(connections.filter((edge) => edge.condition).map((edge) => edge.condition), [
@@ -98,6 +137,37 @@ test('serializes four conditional agent paths that rejoin before verification', 
   ])
   assert.equal(connections.filter((edge) => edge.target === 'node-4' && !edge.condition).length, 4)
   assert.equal(connections.some((edge) => edge.target === 'node-4' && edge.condition), false)
+})
+
+test('accepts shared agent nodes across distinct support-level branches', () => {
+  const graph = makeGroupedRoutedGraph()
+  assert.deepEqual(supportedStarterNodeOrder(graph), [
+    'node-0', 'node-1', 'node-2', 'agent-general', 'agent-specialist', 'node-4', 'node-5', 'node-6',
+  ])
+  const connections = buildStarterConnections(graph.nodes.map((node) => ({
+    ...node,
+    routeLevels: node.id === 'agent-general' ? ['N1', 'N2']
+      : node.id === 'agent-specialist' ? ['N3', 'N3+'] : undefined,
+  })))
+  assert.ok(connections)
+  assert.equal(connections.filter((edge) => edge.condition).length, 4)
+  assert.equal(connections.filter((edge) => edge.target === 'node-4' && !edge.condition).length, 2)
+})
+
+test('distinguishes a linear shared agent from one agent behind all four routes', () => {
+  assert.equal(routingModeForAgentCount(0), 'shared')
+  assert.equal(routingModeForAgentCount(1), 'routed-shared')
+  assert.equal(routingModeForAgentCount(2), 'grouped')
+  assert.equal(routingModeForAgentCount(4), 'dedicated')
+
+  const graph = makeGroupedRoutedGraph()
+  graph.nodes = graph.nodes.filter((node) => node.id !== 'agent-specialist')
+  graph.connections = graph.connections
+    .filter((edge) => edge.source !== 'agent-specialist')
+    .map((edge) => edge.target === 'agent-specialist' ? { ...edge, target: 'agent-general' } : edge)
+  assert.deepEqual(supportedStarterNodeOrder(graph), [
+    'node-0', 'node-1', 'node-2', 'agent-general', 'node-4', 'node-5', 'node-6',
+  ])
 })
 
 test('rejects incomplete or malformed support-level routes', () => {
@@ -146,4 +216,21 @@ test('rejects branches, reversed edges, dangling nodes, and duplicate edge IDs',
   const duplicateEdgeId = makeGraph()
   duplicateEdgeId.connections[1] = { ...duplicateEdgeId.connections[1], id: duplicateEdgeId.connections[0].id }
   assert.equal(supportedStarterNodeOrder(duplicateEdgeId), null)
+})
+
+test('palette only offers missing starter nodes and keeps tier agents on the route control', () => {
+  const graph = makeGraph()
+  assert.deepEqual(addableStarterNodeTypes(graph.nodes), ['ticket.normalize'])
+
+  const withoutVerifier = graph.nodes.filter((node) => node.type !== 'review.verify')
+  assert.deepEqual(addableStarterNodeTypes(withoutVerifier), ['ticket.normalize', 'review.verify'])
+
+  const routed = makeRoutedGraph()
+  assert.deepEqual(addableStarterNodeTypes(routed.nodes.map((node) => ({
+    ...node,
+    routeLevels: node.type === 'ai.agent' ? ['N1'] : undefined,
+  }))), ['ticket.normalize'])
+
+  const withoutAgent = graph.nodes.filter((node) => node.type !== 'ai.agent')
+  assert.deepEqual(addableStarterNodeTypes(withoutAgent), ['ticket.normalize', 'ai.agent'])
 })

@@ -27,24 +27,28 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install Python package and development tools
-        run: python -m pip install -e ".[dev,postgres,control-plane]"
+        run: python -m pip install -e ".[dev,postgres,control-plane,private-review]"
       - name: Check Python lint
-        run: python -m ruff check backend/app backend/tests
+        run: python -m ruff check backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
+      - name: Require PostgreSQL integration-test configuration
+        run: test -n "$POSTGRES_TEST_URL"
       - name: Run backend tests
         run: python -m pytest -q
       - name: Check Python compilation
-        run: python -m compileall -q backend/app backend/tests
+        run: python -m compileall -q backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
@@ -65,12 +69,34 @@ jobs:
           test "$explicit_ips" = "192.0.2.10,192.0.2.11"
       - name: Verify optional PostgreSQL Compose overlay
         env:
-          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: compose-validation-only-secret
+          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: "compose-${{ github.run_id }}-${{ github.run_attempt }}"
         run: |
           set -euo pipefail
           docker compose -f compose.yaml -f compose.postgres.yaml config --quiet
           docker compose -f compose.yaml -f compose.postgres.yaml config --format json \
             | python -c 'import json, sys; config=json.load(sys.stdin); app=config["services"]["support-workflow-studio"]; db=config["services"]["support-workflow-postgres"]; assert not db.get("ports"), "Postgres must not publish a host port"; assert "@support-workflow-postgres:5432/" in app["environment"]["SUPPORT_WORKFLOW_DATABASE_URL"], "Runner DSN must use the private Compose service"; assert app["depends_on"]["support-workflow-postgres"]["condition"] == "service_healthy", "Runner must wait for Postgres health"'
+      - name: Verify optional local Ollama Compose overlay
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yaml -f compose.ollama.yaml config --quiet
+          docker compose -f compose.yaml -f compose.ollama.yaml config --format json \
+            | python -c 'import json, sys; config=json.load(sys.stdin); services=config["services"]; app=services["support-workflow-studio"]; ollama=services["ollama"]; assert ollama["image"]=="ollama/ollama:0.40.18", "Ollama image must be pinned"; assert not ollama.get("ports"), "Ollama must not publish a host port"; assert app["environment"]["SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED"]=="true", "Compose alias support must be explicit"; assert app["depends_on"]["ollama"]["condition"]=="service_healthy", "Runner must wait for Ollama health"; assert "ollama-private" in app["networks"] and "ollama-egress" not in app["networks"], "Runner must use the isolated model network and not the model egress network"; assert config["networks"]["ollama-private"].get("internal") is True, "Model access network must be internal"; assert "ollama-models" in [volume["source"] for volume in ollama["volumes"]], "Model weights must persist in a named volume"'
+      - name: Verify combined runner, Ollama and control-plane Compose overlays
+        env:
+          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: "runner-${{ github.run_id }}-${{ github.run_attempt }}"
+          CONTROL_PLANE_OIDC_ISSUER: https://identity.example.test/
+          CONTROL_PLANE_OIDC_AUDIENCE: support-workflow-studio-api
+          CONTROL_PLANE_OIDC_JWKS_URI: https://identity.example.test/.well-known/jwks.json
+          CONTROL_PLANE_OIDC_CLIENT_ID: support-workflow-studio
+          CONTROL_PLANE_OIDC_REDIRECT_URI: https://portal.example.test/control-plane.html
+          CONTROL_PLANE_ALLOWED_ORIGINS: https://portal.example.test
+          CONTROL_PLANE_SESSION_ISSUER: https://portal.example.test/runner-sessions
+          CONTROL_PLANE_SESSION_KEY_ID: compose-validation-key
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yaml -f compose.postgres.yaml -f compose.ollama.yaml -f compose.control-plane.yaml config --quiet
+          docker compose -f compose.yaml -f compose.postgres.yaml -f compose.ollama.yaml -f compose.control-plane.yaml config --format json \
+            | python -c 'import json, sys; config=json.load(sys.stdin); services=config["services"]; runner=services["support-workflow-studio"]; control=services["support-workflow-control-plane"]; runner_db=services["support-workflow-postgres"]; control_db=services["support-workflow-control-plane-postgres"]; ollama=services["ollama"]; assert not runner_db.get("ports") and not control_db.get("ports") and not ollama.get("ports"), "Databases and Ollama must not publish host ports"; assert "@support-workflow-postgres:5432/" in runner["environment"]["SUPPORT_WORKFLOW_DATABASE_URL"], "Runner must use its private database"; assert control["environment"]["SUPPORT_CONTROL_PLANE_DATABASE_URL_FILE"]=="/run/secrets/control-plane-database-url", "Control-plane database URL must be read from a mounted secret"; assert "SUPPORT_CONTROL_PLANE_DATABASE_URL" not in control["environment"], "Control-plane database URL content must not enter Compose environment"; assert control_db["environment"]["POSTGRES_PASSWORD_FILE"]=="/run/secrets/control-plane-postgres-password", "Control-plane database password must be read from a mounted secret"; assert any(mount.get("target")=="/run/secrets" and mount.get("read_only") for mount in control_db["volumes"]), "Control-plane database secrets must be mounted read only"; assert set(runner["depends_on"]) == {"support-workflow-postgres", "ollama"}, "Runner must wait for both private dependencies"; assert runner["depends_on"]["ollama"]["condition"] == "service_healthy", "Runner must wait for Ollama health"; assert runner["environment"]["SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED"] == "true", "Compose alias support must be explicit"; assert "ollama-private" in runner["networks"] and "ollama-egress" not in runner["networks"], "Runner must not use Ollama model-download egress network"; assert config["networks"]["ollama-private"].get("internal") is True, "Runner-to-Ollama network must be internal"; assert "ollama-private" in ollama["networks"] and "ollama-egress" in ollama["networks"], "Ollama must have private runner access and a separate model-download network"; assert "ollama-models" in [volume["source"] for volume in ollama["volumes"]], "Model weights must persist in a named volume"; port=control["ports"][0]; assert port.get("host_ip")=="127.0.0.1" and port.get("published")=="8001" and port.get("target")==8001, "Control plane must bind only to loopback behind a proxy"; assert control["depends_on"]["support-workflow-control-plane-postgres"]["condition"] == "service_healthy", "Control plane must wait for its database"; assert any(mount.get("target")=="/run/secrets" and mount.get("read_only") for mount in control["volumes"]), "Signing key mount must be read only"; assert control["environment"]["CONTROL_PLANE_AUDIT_HASH_KEY_FILE"]=="/run/secrets/control-plane-audit-hash-key", "Audit key must be read from a mounted file"; assert "CONTROL_PLANE_AUDIT_HASH_KEY" not in control["environment"], "Audit key content must not enter Compose environment"; assert control["environment"]["FORWARDED_ALLOW_IPS"]!="*", "Forwarded headers must not trust arbitrary proxies"; assert control["read_only"] and "ALL" in control["cap_drop"] and "no-new-privileges:true" in control["security_opt"], "Control-plane container hardening is required"'
       - name: Build and smoke-test the local container
         run: |
           cleanup() {
@@ -127,9 +153,10 @@ jobs:
           else:
               raise RuntimeError(f"Compose service did not become healthy: {last_error}")
           PY
+          python backend/scripts/smoke_demo_workflow.py --base-url http://127.0.0.1:8000
       - name: Smoke-test PostgreSQL runner persistence in Compose
         env:
-          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: compose-ci-validation-only-secret
+          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: "compose-${{ github.run_id }}-${{ github.run_attempt }}"
         run: |
           set -euo pipefail
           compose=(docker compose --project-name support-workflow-postgres-ci -f compose.yaml -f compose.postgres.yaml)
@@ -214,24 +241,44 @@ jobs:
           assert bundle["draft"]["revision"] == 1
           assert bundle["draft"]["definition"]["name"] == "Postgres restart persistence check"
           PY
+      - name: Smoke-test and measure two PostgreSQL-backed runners
+        run: python backend/scripts/smoke_postgres_multiworker.py --load-requests 32 --load-clients 8
       - name: Build and smoke-test the metadata-only control plane
         run: |
+          control_plane_secrets_dir="$(mktemp -d)"
           cleanup_control_plane() {
             docker rm --force support-control-plane-ci >/dev/null 2>&1 || true
+            rm -rf "$control_plane_secrets_dir"
           }
           trap cleanup_control_plane EXIT
+          chmod 0755 "$control_plane_secrets_dir"
+          openssl rand -hex 32 > "$control_plane_secrets_dir/control-plane-audit-hash-key"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+            -out "$control_plane_secrets_dir/control-plane-session-signing.pem"
+          chmod 0444 "$control_plane_secrets_dir"/*
           docker build --file Dockerfile.control-plane --tag support-control-plane:ci .
           control_plane_test_url="${POSTGRES_TEST_URL/localhost/host.docker.internal}"
           docker run --detach --name support-control-plane-ci \
             --publish 127.0.0.1:8766:8001 \
             --add-host=host.docker.internal:host-gateway \
+            --mount "type=bind,src=$control_plane_secrets_dir,target=/run/secrets,readonly" \
             --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
             --cap-drop=ALL --security-opt=no-new-privileges \
             --env SUPPORT_CONTROL_PLANE_DATABASE_URL="$control_plane_test_url" \
-            --env CONTROL_PLANE_AUDIT_HASH_KEY=ci-only-test-key-not-for-production-use-000000000000 \
+            --env CONTROL_PLANE_AUDIT_HASH_KEY_FILE=/run/secrets/control-plane-audit-hash-key \
+            --env CONTROL_PLANE_OIDC_ISSUER=https://identity.example.test/ \
+            --env CONTROL_PLANE_OIDC_AUDIENCE=support-workflow-studio-api \
+            --env CONTROL_PLANE_OIDC_JWKS_URI=https://identity.example.test/.well-known/jwks.json \
+            --env CONTROL_PLANE_OIDC_CLIENT_ID=support-workflow-studio \
+            --env CONTROL_PLANE_OIDC_REDIRECT_URI=https://portal.example.test/control-plane.html \
+            --env CONTROL_PLANE_ALLOWED_ORIGINS=https://portal.example.test \
+            --env CONTROL_PLANE_SESSION_ISSUER=https://portal.example.test/runner-sessions \
+            --env CONTROL_PLANE_SESSION_KEY_ID=ci-session-key \
+            --env CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM_FILE=/run/secrets/control-plane-session-signing.pem \
             support-control-plane:ci
           python - <<'PY'
           import time
+          import re
           import urllib.error
           import urllib.request
 
@@ -256,6 +303,12 @@ jobs:
               assert response.status == 200 and '<div id="root"></div>' in page
               assert response.headers.get("Cache-Control") == "no-store"
               assert "default-src 'self'" in response.headers.get("Content-Security-Policy", "")
+          assets = set(re.findall(r'(?:src|href)="(/assets/[^\"]+\.(?:js|css))"', page))
+          assert any(path.endswith(".js") for path in assets), "The control-plane page must reference a JavaScript bundle"
+          assert any(path.endswith(".css") for path in assets), "The control-plane page must reference a stylesheet"
+          for path in assets:
+              with urllib.request.urlopen(f"{base}{path}", timeout=5) as response:
+                  assert response.status == 200 and response.read(1), f"Control-plane asset did not load: {path}"
           with urllib.request.urlopen(f"{base}/api/v1/auth/config", timeout=2) as response:
               assert response.status == 200
 

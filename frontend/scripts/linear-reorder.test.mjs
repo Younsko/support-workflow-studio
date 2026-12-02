@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
-
-const source = readFileSync(new URL('../src/linearReorder.ts', import.meta.url), 'utf8')
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', compiled)(module, module.exports)
-const { reorderLinearNodes } = module.exports
+import { reorderLinearNodes } from '../src/linearReorder.ts'
 
 const nodes = [
   { id: 'trigger', kind: 'trigger' },

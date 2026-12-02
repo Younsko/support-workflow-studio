@@ -1,35 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
+import { handleRunnerSessionResponse, RUNNER_AUTH_REQUIRED_EVENT } from '../src/runnerAuth.ts'
 
 const source = readFileSync(new URL('../src/runnerAuth.ts', import.meta.url), 'utf8')
-const handoffSource = readFileSync(new URL('../src/runnerHandoff.ts', import.meta.url), 'utf8')
-const handoffCompiled = ts.transpileModule(handoffSource, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const handoffModule = { exports: {} }
-new Function('module', 'exports', handoffCompiled)(handoffModule, handoffModule.exports)
-const continuationSource = readFileSync(new URL('../src/control-plane/runnerContinuation.ts', import.meta.url), 'utf8')
-const continuationCompiled = ts.transpileModule(continuationSource, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const continuationModule = { exports: {} }
-new Function('module', 'exports', continuationCompiled)(continuationModule, continuationModule.exports)
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', 'require', compiled)(
-  module,
-  module.exports,
-  (specifier) => {
-    if (specifier === './runnerHandoff') return handoffModule.exports
-    if (specifier === './control-plane/runnerContinuation') return continuationModule.exports
-    throw new Error(`Unexpected test dependency: ${specifier}`)
-  },
-)
-const { handleRunnerSessionResponse, RUNNER_AUTH_REQUIRED_EVENT } = module.exports
 
 function installBrowserStubs() {
   const originals = new Map()

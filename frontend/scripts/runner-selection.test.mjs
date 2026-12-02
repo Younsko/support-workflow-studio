@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
-
-const source = readFileSync(new URL('../src/control-plane/runnerSelection.ts', import.meta.url), 'utf8')
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', compiled)(module, module.exports)
-const { activeSetupRunners, availableSupportRunners, hasRecentHeartbeat, selectSetupRunner, runnerSupportUrl, runnerAppAccess, selectableRunnersForRole } = module.exports
+import {
+  activeSetupRunners,
+  availableSupportRunners,
+  hasRecentHeartbeat,
+  runnerAppAccess,
+  runnerSupportUrl,
+  selectSetupRunner,
+  selectableRunnersForRole,
+} from '../src/control-plane/runnerSelection.ts'
 
 const now = Date.parse('2026-11-26T12:00:00.000Z')
 const runners = [

@@ -1,29 +1,22 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
+import { summarizeRunnerActivity } from '../src/control-plane/activitySummary.mjs'
 
-const source = readFileSync(new URL('../src/control-plane/activitySummary.ts', import.meta.url), 'utf8')
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', compiled)(module, module.exports)
-const { summarizeRunnerActivity } = module.exports
-
-test('summarizes only runner decisions and explicit publication outcomes', () => {
+test('summarizes runner decisions, publication outcomes, and model request attempts', () => {
   const summary = summarizeRunnerActivity([
-    { source: 'runner', event_type: 'decision.approved' },
+    { source: 'runner', event_type: 'decision.approved', model_calls_delta: 2 },
     { source: 'runner', event_type: 'decision.rejected' },
     { source: 'runner', event_type: 'draft.edited' },
-    { source: 'runner', event_type: 'publish.succeeded', outcome: 'published' },
+    { source: 'runner', event_type: 'publish.succeeded', outcome: 'published', model_calls_delta: 1 },
     { source: 'runner', event_type: 'publish.unknown', outcome: 'unknown' },
     { source: 'runner', event_type: 'publish.failed', outcome: 'failed' },
     { source: 'runner', event_type: 'publish.succeeded', outcome: 'simulated' },
     { source: 'runner', event_type: 'publish.simulated', outcome: 'simulated' },
-    { source: 'runner', event_type: 'workflow.started' },
-    { source: 'control_plane', event_type: 'decision.approved' },
-    { source: 'runner', event_type: 'publish.succeeded', outcome: 'not_started' },
+    { source: 'runner', event_type: 'workflow.started', model_calls_delta: 4 },
+    { source: 'control_plane', event_type: 'decision.approved', model_calls_delta: 40 },
+    { source: 'runner', event_type: 'workflow.started', model_calls_delta: -1 },
+    { source: 'runner', event_type: 'workflow.started', model_calls_delta: 41 },
+    { source: 'runner', event_type: 'workflow.started', model_calls_delta: 2.5 },
   ])
 
   assert.deepEqual(summary, {
@@ -35,22 +28,14 @@ test('summarizes only runner decisions and explicit publication outcomes', () =>
     unknown: 1,
     failed: 1,
     simulated: 2,
+    modelCalls: 7,
   })
 })
 
 test('returns zero counts for an empty or unrelated event history', () => {
   assert.deepEqual(summarizeRunnerActivity([]), {
-    decisions: 0,
-    approved: 0,
-    rejected: 0,
-    edited: 0,
-    published: 0,
-    unknown: 0,
-    failed: 0,
-    simulated: 0,
+    decisions: 0, approved: 0, rejected: 0, edited: 0,
+    published: 0, unknown: 0, failed: 0, simulated: 0, modelCalls: 0,
   })
-  assert.equal(
-    summarizeRunnerActivity([{ source: 'runner', event_type: 'workflow.started' }]).decisions,
-    0,
-  )
+  assert.equal(summarizeRunnerActivity([{ source: 'runner', event_type: 'workflow.started' }]).decisions, 0)
 })

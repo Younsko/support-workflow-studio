@@ -1,0 +1,83 @@
+services:
+  support-workflow-control-plane:
+    build:
+      context: .
+      dockerfile: Dockerfile.control-plane
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      support-workflow-control-plane-postgres:
+        condition: service_healthy
+    environment:
+      FORWARDED_ALLOW_IPS: "${SUPPORT_TRUSTED_PROXY_IPS:-${SUPPORT_TRUSTED_LOCAL_CLIENT_IP:-172.29.241.1},127.0.0.1,::1}"
+      SUPPORT_CONTROL_PLANE_DATABASE_URL_FILE: /run/secrets/control-plane-database-url
+      CONTROL_PLANE_AUDIT_HASH_KEY_FILE: /run/secrets/control-plane-audit-hash-key
+      CONTROL_PLANE_OIDC_ISSUER: ${CONTROL_PLANE_OIDC_ISSUER:?Set the OIDC issuer URL}
+      CONTROL_PLANE_OIDC_AUDIENCE: ${CONTROL_PLANE_OIDC_AUDIENCE:?Set the OIDC API audience}
+      CONTROL_PLANE_OIDC_JWKS_URI: ${CONTROL_PLANE_OIDC_JWKS_URI:?Set the OIDC JWKS URL}
+      CONTROL_PLANE_OIDC_CLIENT_ID: ${CONTROL_PLANE_OIDC_CLIENT_ID:?Set the OIDC public client ID}
+      CONTROL_PLANE_OIDC_REDIRECT_URI: ${CONTROL_PLANE_OIDC_REDIRECT_URI:?Set the exact HTTPS callback URI}
+      CONTROL_PLANE_ALLOWED_ORIGINS: ${CONTROL_PLANE_ALLOWED_ORIGINS:?Set the exact HTTPS browser origin}
+      CONTROL_PLANE_SESSION_ISSUER: ${CONTROL_PLANE_SESSION_ISSUER:?Set the HTTPS runner-session issuer}
+      CONTROL_PLANE_SESSION_KEY_ID: ${CONTROL_PLANE_SESSION_KEY_ID:?Set the runner-session signing key ID}
+      CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM_FILE: /run/secrets/control-plane-session-signing.pem
+      CONTROL_PLANE_SESSION_PREVIOUS_PUBLIC_KEYS_JSON: ${CONTROL_PLANE_SESSION_PREVIOUS_PUBLIC_KEYS_JSON:-[]}
+      CONTROL_PLANE_ENVIRONMENT: production
+      CONTROL_PLANE_ALLOW_MANUAL_INVITES: "false"
+      CONTROL_PLANE_PUBLIC_URL: ${CONTROL_PLANE_PUBLIC_URL:-}
+      CONTROL_PLANE_MAIL_FROM: ${CONTROL_PLANE_MAIL_FROM:-}
+      CONTROL_PLANE_SMTP_HOST: ${CONTROL_PLANE_SMTP_HOST:-}
+      CONTROL_PLANE_SMTP_PORT: ${CONTROL_PLANE_SMTP_PORT:-587}
+      CONTROL_PLANE_SMTP_SECURITY: ${CONTROL_PLANE_SMTP_SECURITY:-starttls}
+      CONTROL_PLANE_SMTP_USERNAME: ${CONTROL_PLANE_SMTP_USERNAME:-}
+      CONTROL_PLANE_SMTP_PASSWORD_FILE: ${CONTROL_PLANE_SMTP_PASSWORD_FILE:-}
+    volumes:
+      - ./secrets:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/ready', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  support-workflow-control-plane-postgres:
+    image: postgres:17.12-alpine3.24
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${CONTROL_PLANE_POSTGRES_DB:-support_control_plane}
+      POSTGRES_USER: ${CONTROL_PLANE_POSTGRES_USER:-support_control_plane}
+      POSTGRES_PASSWORD_FILE: /run/secrets/control-plane-postgres-password
+    volumes:
+      - control-plane-postgres-state:/var/lib/postgresql/data
+      - ./secrets:/run/secrets:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  control-plane-postgres-state:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SUPPORT_COMPOSE_SUBNET:-172.29.241.0/24}
+          gateway: ${SUPPORT_TRUSTED_LOCAL_CLIENT_IP:-172.29.241.1}

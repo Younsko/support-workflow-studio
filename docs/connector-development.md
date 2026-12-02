@@ -1,6 +1,6 @@
 # Connector development guide
 
-This guide describes the current adapter boundary and the requirements for adding a connector. The repository currently ships Jira Service Management Cloud and a read-only ServiceNow incident connector. The visual workflow definition API is local. A fail-closed compiler connects the supported linear starter topology, with optional deterministic ticket normalization, to the existing ticket runtime; it does not yet dispatch arbitrary graphs or execute connector nodes as independent workers.
+This guide describes the current adapter boundary and the requirements for adding a connector. The repository currently ships Jira Service Management Cloud and a read-only ServiceNow incident connector. The visual workflow definition API is local. A fail-closed compiler connects the supported linear starter or N1/N2/N3/N3+ routed topology, with optional deterministic ticket normalization and shared agent nodes, to the existing ticket runtime; it does not yet dispatch arbitrary graphs or execute connector nodes as independent workers.
 
 ## ServiceNow adapter status
 

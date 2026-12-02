@@ -135,6 +135,44 @@ def test_model_call_cap_is_bounded_and_malformed_configuration_fails_closed(monk
     assert ProviderConfig.from_env().max_calls == 1
 
 
+def test_model_input_size_cap_is_bounded_and_malformed_configuration_uses_default(monkeypatch) -> None:
+    monkeypatch.setenv("MODEL_MAX_INPUT_BYTES", "2048")
+    assert providers.configured_model_input_limit_bytes() == 4096
+
+    monkeypatch.setenv("MODEL_MAX_INPUT_BYTES", "900000")
+    assert providers.configured_model_input_limit_bytes() == 524288
+
+    monkeypatch.setenv("MODEL_MAX_INPUT_BYTES", "32768")
+    assert providers.configured_model_input_limit_bytes() == 32768
+
+    monkeypatch.setenv("MODEL_MAX_INPUT_BYTES", "not-a-number")
+    assert providers.configured_model_input_limit_bytes() == 65536
+
+
+def test_generate_rejects_oversized_prompt_before_network_request(monkeypatch) -> None:
+    monkeypatch.setenv("MODEL_MAX_INPUT_BYTES", "4096")
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://llm.example/v1",
+        timeout=1,
+        max_calls=1,
+        external_ticket_consent=True,
+    )
+    client_created = False
+
+    def unexpected_client(**_kwargs: object) -> FakeAsyncClient:
+        nonlocal client_created
+        client_created = True
+        raise AssertionError("Oversized prompt must be rejected before creating a provider client.")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", unexpected_client)
+    with pytest.raises(ProviderError, match="prompt-content size limit; no provider request was sent"):
+        asyncio.run(providers.generate(config, "s" * 2048, "t" * 2049))
+    assert client_created is False
+
+
 def test_groq_key_is_not_sent_to_another_compatible_host(monkeypatch) -> None:
     monkeypatch.setenv("MODEL_PROVIDER", "openai-compatible")
     monkeypatch.setenv("MODEL_BASE_URL", "https://llm.example/v1")
@@ -256,6 +294,31 @@ def test_secondary_model_profiles_require_scoped_credentials_and_consent(
     assert profile.external_ticket_inference_allowed is True
 
 
+def test_agent_profile_lookup_is_runner_local_and_public_metadata_never_contains_keys(monkeypatch) -> None:
+    monkeypatch.setenv("MODEL_PROVIDER", "demo")
+    monkeypatch.setenv("MODEL_NAME", "Synthetic model")
+    monkeypatch.setenv("COUNCIL_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("COUNCIL_MODEL", "synthetic-council")
+    monkeypatch.setenv("COUNCIL_BASE_URL", "https://models.example/v1")
+    monkeypatch.setenv("COUNCIL_API_KEY", "synthetic-council-secret")
+    scope = providers.model_destination_scope(
+        "openai-compatible", "https://models.example/v1"
+    )
+    monkeypatch.setenv("COUNCIL_API_KEY_SCOPE", scope)
+    monkeypatch.setenv("ALLOW_COUNCIL_EXTERNAL_TICKET_INFERENCE", "true")
+    monkeypatch.setenv("COUNCIL_CONSENT_SCOPE", scope)
+
+    assert ProviderConfig.agent_profile("primary").provider == "demo"
+    council = ProviderConfig.agent_profile("council")
+    assert council is not None and council.model == "synthetic-council"
+    assert ProviderConfig.agent_profile("missing") is None
+    assert ProviderConfig.public_agent_profiles() == [
+        {"id": "primary", "provider": "demo", "model": "Synthetic model"},
+        {"id": "council", "provider": "openai-compatible", "model": "synthetic-council"},
+    ]
+    assert "synthetic-council-secret" not in str(ProviderConfig.public_agent_profiles())
+
+
 def test_generate_rejects_external_profile_without_destination_consent(
     monkeypatch,
 ) -> None:
@@ -275,7 +338,11 @@ def test_generate_rejects_external_profile_without_destination_consent(
 
 
 def test_openai_compatible_request_and_response_shape(monkeypatch) -> None:
-    response = FakeResponse({"choices": [{"message": {"content": "Draft text"}}]})
+    monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "768")
+    response = FakeResponse({
+        "choices": [{"message": {"content": "Draft text"}}],
+        "usage": {"prompt_tokens": 31, "completion_tokens": 12},
+    })
     client = FakeAsyncClient(response=response, timeout=9)
     monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
     config = ProviderConfig(
@@ -288,9 +355,13 @@ def test_openai_compatible_request_and_response_shape(monkeypatch) -> None:
         external_ticket_consent=True,
     )
 
-    result = asyncio.run(providers.generate(config, "System", "Prompt"))
+    usage: list[tuple[int | None, int | None]] = []
+    result = asyncio.run(
+        providers.generate(config, "System", "Prompt", on_usage=lambda i, o: usage.append((i, o)))
+    )
 
     assert result == "Draft text"
+    assert usage == [(31, 12)]
     assert client.timeout == 9
     assert client.request == {
         "url": "https://llm.example/v1/chat/completions",
@@ -305,7 +376,7 @@ def test_openai_compatible_request_and_response_shape(monkeypatch) -> None:
                 {"role": "user", "content": "Prompt"},
             ],
             "temperature": 0.2,
-            "max_tokens": 2048,
+            "max_tokens": 768,
         },
     }
 
@@ -324,12 +395,21 @@ def test_ollama_cloud_omits_unsupported_structured_output_format(monkeypatch) ->
         external_ticket_consent=True,
     )
 
+    output_schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": False,
+    }
     result = asyncio.run(
         providers.generate(
             config,
             "Return JSON.",
             "Analyze a synthetic request.",
-            response_format={"type": "json_schema", "json_schema": {"name": "result"}},
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "result", "schema": output_schema},
+            },
         )
     )
 
@@ -343,6 +423,92 @@ def test_ollama_cloud_omits_unsupported_structured_output_format(monkeypatch) ->
     system_message = messages[0]
     assert isinstance(system_message, dict)
     assert "application validates the response" in system_message["content"]
+    assert json.dumps(output_schema, ensure_ascii=True, separators=(",", ":")) in system_message["content"]
+
+
+def test_generic_openai_compatible_provider_gets_schema_in_prompt_and_json_mode(monkeypatch) -> None:
+    response = FakeResponse({"choices": [{"message": {"content": '{"ok":true}'}}]})
+    client = FakeAsyncClient(response=response, timeout=9)
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://models.example/v1",
+        timeout=9,
+        max_calls=4,
+        external_ticket_consent=True,
+    )
+    output_schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": False,
+    }
+
+    result = asyncio.run(
+        providers.generate(
+            config,
+            "Classify this request.",
+            "Synthetic request only.",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "result", "schema": output_schema},
+            },
+        )
+    )
+
+    assert result == '{"ok":true}'
+    assert client.request is not None
+    body = client.request["json"]
+    assert isinstance(body, dict)
+    assert body["response_format"] == {"type": "json_object"}
+    messages = body["messages"]
+    assert isinstance(messages, list)
+    system_message = messages[0]
+    assert isinstance(system_message, dict)
+    assert json.dumps(output_schema, ensure_ascii=True, separators=(",", ":")) in system_message["content"]
+
+
+def test_openai_compatible_sends_json_schema_to_openai(monkeypatch) -> None:
+    response = FakeResponse({"choices": [{"message": {"content": '{"ok":true}'}}]})
+    client = FakeAsyncClient(response=response, timeout=9)
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
+    config = ProviderConfig(
+        provider="openai-compatible",
+        model="synthetic-model",
+        api_key="synthetic-key",
+        base_url="https://api.openai.com/v1",
+        timeout=9,
+        max_calls=4,
+        external_ticket_consent=True,
+    )
+    output_schema = {
+        "name": "result",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        },
+    }
+
+    result = asyncio.run(
+        providers.generate(
+            config,
+            "Return a JSON object.",
+            "Check the synthetic request.",
+            response_format={"type": "json_schema", "json_schema": output_schema},
+        )
+    )
+
+    assert result == '{"ok":true}'
+    assert client.request is not None
+    assert client.request["json"]["response_format"] == {
+        "type": "json_schema",
+        "json_schema": output_schema,
+    }
 
 
 def test_openai_compatible_retries_rate_limit_once(monkeypatch) -> None:
@@ -408,6 +574,7 @@ def test_openai_compatible_retries_rate_limit_once(monkeypatch) -> None:
 
     monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(providers.asyncio, "sleep", fake_sleep)
+    reserved_retries: list[bool] = []
     config = ProviderConfig(
         provider="openai-compatible",
         model="synthetic-model",
@@ -418,9 +585,17 @@ def test_openai_compatible_retries_rate_limit_once(monkeypatch) -> None:
         external_ticket_consent=True,
     )
 
-    assert asyncio.run(providers.generate(config, "System", "Prompt")) == "Draft text"
+    assert asyncio.run(
+        providers.generate(
+            config,
+            "System",
+            "Prompt",
+            reserve_retry=lambda: reserved_retries.append(True),
+        )
+    ) == "Draft text"
     assert client.calls == 2
     assert sleeps == [0.5]
+    assert reserved_retries == [True]
 
 
 def test_anthropic_request_extracts_only_text_blocks(monkeypatch) -> None:
@@ -430,7 +605,8 @@ def test_anthropic_request_extracts_only_text_blocks(monkeypatch) -> None:
                 {"type": "text", "text": "First"},
                 {"type": "tool_use", "id": "synthetic-tool"},
                 {"type": "text", "text": "Second"},
-            ]
+            ],
+            "usage": {"input_tokens": 27, "output_tokens": 14},
         }
     )
     client = FakeAsyncClient(response=response, timeout=11)
@@ -446,9 +622,13 @@ def test_anthropic_request_extracts_only_text_blocks(monkeypatch) -> None:
         external_ticket_consent=True,
     )
 
-    result = asyncio.run(providers.generate(config, "System", "Prompt"))
+    usage: list[tuple[int | None, int | None]] = []
+    result = asyncio.run(
+        providers.generate(config, "System", "Prompt", on_usage=lambda i, o: usage.append((i, o)))
+    )
 
     assert result == "First\nSecond"
+    assert usage == [(27, 14)]
     assert client.request == {
         "url": "https://api.anthropic.com/v1/messages",
         "headers": {
@@ -464,6 +644,106 @@ def test_anthropic_request_extracts_only_text_blocks(monkeypatch) -> None:
             "messages": [{"role": "user", "content": "Prompt"}],
         },
     }
+
+
+def test_anthropic_receives_native_json_schema_output_config(monkeypatch) -> None:
+    response = FakeResponse(
+        {"content": [{"type": "text", "text": '{"score":9,"findings":[],"missing_checks":[]}'}]}
+    )
+    client = FakeAsyncClient(response=response, timeout=11)
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
+    config = ProviderConfig(
+        provider="anthropic",
+        model="synthetic-claude",
+        api_key="synthetic-secret",
+        base_url="",
+        timeout=11,
+        max_calls=4,
+        external_ticket_consent=True,
+    )
+    schema = {
+        "type": "object",
+        "properties": {"score": {"type": "number"}},
+        "required": ["score"],
+        "additionalProperties": False,
+    }
+
+    result = asyncio.run(
+        providers.generate(
+            config,
+            "Review the plan.",
+            "Synthetic plan.",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "plan_review", "strict": True, "schema": schema},
+            },
+        )
+    )
+
+    assert result == '{"score":9,"findings":[],"missing_checks":[]}'
+    assert client.request is not None
+    assert client.request["json"]["output_config"] == {
+        "format": {"type": "json_schema", "schema": schema}
+    }
+
+
+def test_local_ollama_receives_json_schema_format(monkeypatch) -> None:
+    response = FakeResponse({"message": {"content": '{"score":9}'}})
+    model_response = FakeResponse(
+        {"models": [{"name": "synthetic-local", "size": 1024 * 1024 * 64}]}
+    )
+    client = FakeAsyncClient(
+        response=response, model_response=model_response, timeout=5
+    )
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: client)
+    config = ProviderConfig(
+        provider="ollama-local",
+        model="synthetic-local",
+        api_key="",
+        base_url="http://127.0.0.1:11434",
+        timeout=5,
+        max_calls=4,
+        external_ticket_consent=False,
+    )
+    schema = {
+        "type": "object",
+        "properties": {"score": {"type": "number"}},
+        "required": ["score"],
+        "additionalProperties": False,
+    }
+
+    result = asyncio.run(
+        providers.generate(
+            config,
+            "Review the plan.",
+            "Synthetic plan.",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "plan_review", "strict": True, "schema": schema},
+            },
+        )
+    )
+
+    assert result == '{"score":9}'
+    assert client.request is not None
+    assert client.request["json"]["format"] == schema
+
+
+def test_provider_usage_missing_or_malformed_is_reported_as_unknown() -> None:
+    reports: list[tuple[int | None, int | None]] = []
+
+    providers._report_usage(
+        {"choices": [{"message": {"content": "synthetic"}}]},
+        lambda input_tokens, output_tokens: reports.append((input_tokens, output_tokens)),
+        provider="openai-compatible",
+    )
+    providers._report_usage(
+        {"usage": {"prompt_tokens": True, "completion_tokens": -1}},
+        lambda input_tokens, output_tokens: reports.append((input_tokens, output_tokens)),
+        provider="openai-compatible",
+    )
+
+    assert reports == [(None, None), (None, None)]
 
 
 def test_local_openai_compatible_endpoint_is_allowed(monkeypatch) -> None:
@@ -485,8 +765,13 @@ def test_local_openai_compatible_endpoint_is_allowed(monkeypatch) -> None:
 
 
 def test_ollama_local_native_api_needs_no_key_or_external_consent(monkeypatch) -> None:
+    monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "512")
     response = FakeResponse(
-        {"message": {"role": "assistant", "content": "Local draft"}}
+        {
+            "message": {"role": "assistant", "content": "Local draft"},
+            "prompt_eval_count": 44,
+            "eval_count": 9,
+        }
     )
     model_response = FakeResponse(
         {"models": [{"name": "installed-model", "size": 1_000_000_000}]}
@@ -506,7 +791,11 @@ def test_ollama_local_native_api_needs_no_key_or_external_consent(monkeypatch) -
 
     assert config.live is True
     assert config.requires_external_ticket_consent is False
-    assert asyncio.run(providers.generate(config, "System", "Prompt")) == "Local draft"
+    usage: list[tuple[int | None, int | None]] = []
+    assert asyncio.run(
+        providers.generate(config, "System", "Prompt", on_usage=lambda i, o: usage.append((i, o)))
+    ) == "Local draft"
+    assert usage == [(44, 9)]
     assert client.model_list_request == {"url": "http://127.0.0.1:11434/api/tags"}
     assert client.request == {
         "url": "http://127.0.0.1:11434/api/chat",
@@ -521,7 +810,7 @@ def test_ollama_local_native_api_needs_no_key_or_external_consent(monkeypatch) -
                 {"role": "system", "content": "System"},
                 {"role": "user", "content": "Prompt"},
             ],
-            "options": {"temperature": 0.2},
+            "options": {"temperature": 0.2, "num_predict": 512},
         },
     }
 
@@ -774,6 +1063,63 @@ def test_provider_connection_check_ollama_uses_only_loopback_catalog(monkeypatch
         "url": "http://127.0.0.1:11434/api/tags",
             "headers": {"Accept-Encoding": "identity"},
     }
+
+
+def test_ollama_endpoint_allows_only_explicit_private_compose_service(monkeypatch) -> None:
+    monkeypatch.delenv("SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED", raising=False)
+    assert providers.is_ollama_local_endpoint("http://127.0.0.1:11434")
+    assert not providers.is_ollama_local_endpoint("http://ollama:11434")
+    assert providers.is_ollama_local_endpoint(
+        "http://ollama:11434", allow_compose_service=True
+    )
+    for endpoint in (
+        "http://ollama.evil.test:11434",
+        "http://ollama:80",
+        "http://ollama:11434/api",
+        "http://user:pass@ollama:11434",
+        "http://ollama:11434/?next=outside",
+        "http://[invalid:11434",
+    ):
+        assert not providers.is_ollama_local_endpoint(
+            endpoint, allow_compose_service=True
+        )
+
+
+def test_provider_connection_check_allows_explicit_compose_ollama_catalog(monkeypatch) -> None:
+    monkeypatch.setenv("SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED", "true")
+    requested = []
+
+    class CatalogClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def stream(self, method, url, *, headers, json=None):
+            requested.append((method, url, headers, json))
+            return FakeResponseContext(
+                FakeResponse({"models": [{"name": "installed-model", "size": 20_000_000}]})
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **_kwargs: CatalogClient())
+    config = ProviderConfig(
+        provider="ollama-local",
+        model="installed-model",
+        api_key="",
+        base_url="http://ollama:11434",
+        timeout=5,
+        max_calls=1,
+    )
+
+    result = asyncio.run(providers.check_provider_connection(config))
+
+    assert result["status"] == "ready"
+    assert result["inference_sent"] is False
+    assert result["ticket_content_sent"] is False
+    assert requested == [
+        ("GET", "http://ollama:11434/api/tags", {"Accept-Encoding": "identity"}, None)
+    ]
 
 
 def test_provider_response_refuses_declared_oversize_without_reading(monkeypatch) -> None:
