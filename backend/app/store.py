@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import hmac
 import json
 import os
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .schemas import CaseRecord, WorkflowResult, _trusted_utc_timestamp
+from .schemas import (
+    CasePage,
+    CaseRecord,
+    WorkflowResult,
+    WorkflowRunPage,
+    _trusted_utc_timestamp,
+)
 
 RunEventType = Literal[
     "workflow.started",
@@ -32,6 +43,11 @@ RunEventType = Literal[
 RunStatus = Literal["awaiting_human", "approved", "edited", "rejected", "failed"]
 PublishOutcome = Literal["not_started", "published", "unknown", "failed", "simulated"]
 AuditActorRole = Literal["Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"]
+ConfigurationAuditScope = Literal[
+    "jira", "servicenow", "knowledge", "model", "triage", "runner", "retention",
+    "review.device.bootstrapped", "review.device.enrollment_requested",
+    "review.device.approved", "review.device.revoked",
+]
 
 
 def _retention_terminal_at(
@@ -49,6 +65,129 @@ def _retention_terminal_at(
     return None
 
 
+def _runner_audit_hash_key() -> bytes | None:
+    raw_key = os.getenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", "")
+    if not raw_key:
+        return None
+    key = raw_key.encode("utf-8")
+    if len(key) < 32:
+        raise ValueError("SUPPORT_RUNNER_AUDIT_HASH_KEY must contain at least 32 UTF-8 bytes.")
+    return key
+
+
+def runner_case_reference(key: bytes, workspace_id: str, case_id: str) -> str:
+    """Create a stable, workspace-scoped reference for runner audit metadata."""
+    if len(key) < 32:
+        raise ValueError("Runner audit hash key must contain at least 32 bytes.")
+    digest = hmac.new(
+        key,
+        b"support-workflow-runner-case:v1:"
+        + workspace_id.encode("ascii")
+        + b":"
+        + case_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"case:v1:{digest}"
+
+
+def _content_purge_key_check(key: bytes, workspace_id: str) -> str:
+    """Bind purge tombstones to the stable workspace key without storing the key."""
+    return hmac.new(
+        key,
+        b"support-workflow-content-purge-key:v1:" + workspace_id.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+class ContentPurgeRestoreBlocked(RuntimeError):
+    """A purged case must not be silently restored by a later source sync."""
+
+
+def _insert_case_purge_tombstone(
+    connection: Any,
+    *,
+    workspace_id: str,
+    case_id: str,
+    key: bytes,
+    policy_version: int,
+    purged_at: datetime,
+    placeholder: str,
+) -> str:
+    """Persist a workspace-keyed, content-free case tombstone in the active transaction."""
+    if policy_version < 1:
+        raise ValueError("A content-purge tombstone requires a positive policy version.")
+    if purged_at.tzinfo is None or purged_at.utcoffset() is None:
+        raise ValueError("A content-purge timestamp must include a timezone.")
+    case_ref = runner_case_reference(key, workspace_id, case_id)
+    key_check = _content_purge_key_check(key, workspace_id)
+    existing = connection.execute(
+        "SELECT key_check FROM content_purge_tombstones "
+        f"WHERE workspace_id={placeholder} LIMIT 1",
+        (workspace_id,),
+    ).fetchone()
+    if existing is not None and not hmac.compare_digest(
+        str(existing["key_check"]), key_check
+    ):
+        raise ContentPurgeRestoreBlocked(
+            "The runner's audit key changed after content purge; a new tombstone cannot be recorded."
+        )
+    connection.execute(
+        "INSERT INTO content_purge_tombstones "
+        "(workspace_id,case_ref,key_check,policy_version,purged_at) "
+        f"VALUES ({placeholder},{placeholder},{placeholder},{placeholder},{placeholder}) "
+        "ON CONFLICT DO NOTHING",
+        (
+            workspace_id,
+            case_ref,
+            key_check,
+            policy_version,
+            purged_at.astimezone(UTC)
+            if placeholder == "%s"
+            else purged_at.astimezone(UTC).isoformat(),
+        ),
+    )
+    return case_ref
+
+
+def _ensure_case_not_purged(
+    connection: Any, workspace_id: str, case_id: str, placeholder: str
+) -> None:
+    """Fail closed when an upsert would restore content covered by a tombstone."""
+    query = (
+        "SELECT key_check FROM content_purge_tombstones "
+        f"WHERE workspace_id={placeholder} LIMIT 1"
+    )
+    key_row = connection.execute(query, (workspace_id,)).fetchone()
+    if key_row is None:
+        return
+    key = _runner_audit_hash_key()
+    if key is None:
+        raise ContentPurgeRestoreBlocked(
+            "The runner's stable audit key is required to preserve content-purge tombstones."
+        )
+    saved_check = str(key_row["key_check"])
+    if not hmac.compare_digest(saved_check, _content_purge_key_check(key, workspace_id)):
+        raise ContentPurgeRestoreBlocked(
+            "The runner's audit key changed after content purge; case restoration is blocked."
+        )
+    case_ref = runner_case_reference(key, workspace_id, case_id)
+    tombstone_query = (
+        "SELECT 1 FROM content_purge_tombstones "
+        f"WHERE workspace_id={placeholder} AND case_ref={placeholder}"
+    )
+    if connection.execute(tombstone_query, (workspace_id, case_ref)).fetchone() is not None:
+        raise ContentPurgeRestoreBlocked(
+            "This case's local content was purged and cannot be restored by synchronization."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RetentionClassification:
+    preview: dict[str, object]
+    eligible_case_ids: frozenset[str]
+    eligible_run_ids: frozenset[str]
+
+
 def _retention_preview_from_metadata(
     *,
     cases: list[dict[str, object]],
@@ -56,9 +195,10 @@ def _retention_preview_from_metadata(
     protected_run_ids: set[str],
     active_case_ids: set[str],
     audited_case_ids: set[str],
+    pseudonymous_audit_refs_without_key: bool = False,
     retention_days: int,
     now: datetime,
-) -> dict[str, object]:
+) -> RetentionClassification:
     if not 1 <= retention_days <= 3650:
         raise ValueError("Content retention must be from 1 to 3650 days.")
     if now.tzinfo is None or now.utcoffset() is None:
@@ -69,6 +209,8 @@ def _retention_preview_from_metadata(
     run_reasons: dict[str, int] = {}
     run_state: dict[str, str] = {}
     case_runs: dict[str, list[str]] = {}
+    eligible_run_ids: set[str] = set()
+    eligible_case_ids: set[str] = set()
 
     def bump(counts: dict[str, int], reasons: dict[str, int], kind: str, reason: str) -> None:
         counts[kind] += 1
@@ -114,19 +256,35 @@ def _retention_preview_from_metadata(
         else:
             kind, reason = "protected", "human_decision_or_publication_pending"
         run_state[run_id] = kind
+        if kind == "eligible":
+            eligible_run_ids.add(run_id)
         bump(run_counts, run_reasons, kind, reason)
 
     case_counts = {"eligible": 0, "protected": 0, "unclassifiable": 0}
     case_reasons: dict[str, int] = {}
+    terminal_case_states = {"resolved", "closed", "done", "completed", "cancelled", "canceled"}
+    active_case_states = {
+        "new", "open", "in progress", "work in progress", "pending", "on hold",
+        "waiting", "awaiting customer", "awaiting support", "assigned", "active", "reopened",
+    }
     for row in cases:
         case_id = str(row.get("id") or "")
+        source_status = str(row.get("status") or "").strip().casefold()
         closed_at = _trusted_utc_timestamp(row.get("closed_at"))
-        if not case_id or closed_at is None:
+        if not case_id:
+            kind, reason = "unclassifiable", "ticket_identity_missing"
+        elif source_status in active_case_states:
+            kind, reason = "protected", "source_ticket_not_closed"
+        elif source_status not in terminal_case_states:
+            kind, reason = "unclassifiable", "source_ticket_state_unrecognized"
+        elif closed_at is None:
             kind, reason = "unclassifiable", "trusted_source_closure_time_missing"
         elif closed_at > cutoff:
             kind, reason = "protected", "retention_window_not_elapsed"
         elif case_id in active_case_ids:
             kind, reason = "protected", "auto_triage_active_or_retryable"
+        elif pseudonymous_audit_refs_without_key:
+            kind, reason = "protected", "audit_reference_key_unavailable"
         elif case_id in audited_case_ids:
             kind, reason = "protected", "audit_reference_needs_pseudonymization"
         else:
@@ -138,17 +296,23 @@ def _retention_preview_from_metadata(
                 kind, reason = "protected", "linked_run_not_yet_eligible"
             else:
                 kind, reason = "eligible", "closed_ticket_older_than_cutoff"
+        if kind == "eligible":
+            eligible_case_ids.add(case_id)
         bump(case_counts, case_reasons, kind, reason)
 
-    return {
-        "preview_only": True,
-        "scope": "ticket_and_run_payloads",
-        "retention_days": retention_days,
-        "as_of": current.isoformat(),
-        "cutoff_at": cutoff.isoformat(),
-        "tickets": {**case_counts, "reasons": case_reasons},
-        "runs": {**run_counts, "reasons": run_reasons},
-    }
+    return RetentionClassification(
+        preview={
+            "preview_only": True,
+            "scope": "ticket_and_run_payloads",
+            "retention_days": retention_days,
+            "as_of": current.isoformat(),
+            "cutoff_at": cutoff.isoformat(),
+            "tickets": {**case_counts, "reasons": case_reasons},
+            "runs": {**run_counts, "reasons": run_reasons},
+        },
+        eligible_case_ids=frozenset(eligible_case_ids),
+        eligible_run_ids=frozenset(eligible_run_ids),
+    )
 _PRIVATE_CHECKPOINT_FIELDS = frozenset(
     {
         "schema_version",
@@ -189,27 +353,48 @@ _PRIVATE_REVIEW_CHECKPOINT_FIELDS = _PRIVATE_DESIGN_CHECKPOINT_FIELDS | frozense
         "started_at",
     }
 )
+_PRIVATE_USAGE_CHECKPOINT_FIELDS = frozenset(
+    {
+        "model_input_tokens",
+        "model_output_tokens",
+        "model_usage_unreported_attempts",
+    }
+)
 
 
 def _serialize_private_checkpoint(payload: dict[str, object] | None) -> str | None:
     if payload is None:
         return None
+    schema_version = payload.get("schema_version") if isinstance(payload, dict) else None
+    expected_fields = (
+        _PRIVATE_CHECKPOINT_FIELDS
+        if isinstance(payload, dict) and payload.get("stage_id") == "investigation-lanes"
+        else _PRIVATE_DESIGN_CHECKPOINT_FIELDS
+        if isinstance(payload, dict) and payload.get("stage_id") == "design"
+        else _PRIVATE_REVIEW_CHECKPOINT_FIELDS
+    )
+    if schema_version == 2:
+        expected_fields = expected_fields | _PRIVATE_USAGE_CHECKPOINT_FIELDS
     if (
         not isinstance(payload, dict)
-        or set(payload)
-        != (
-            _PRIVATE_CHECKPOINT_FIELDS
-            if payload.get("stage_id") == "investigation-lanes"
-            else _PRIVATE_DESIGN_CHECKPOINT_FIELDS
-            if payload.get("stage_id") == "design"
-            else _PRIVATE_REVIEW_CHECKPOINT_FIELDS
-        )
-        or payload.get("schema_version") != 1
+        or set(payload) != expected_fields
+        or schema_version not in {1, 2}
         or payload.get("stage_id") not in {"investigation-lanes", "design", "human"}
         or not isinstance(payload.get("binding_fingerprint"), str)
         or not re.fullmatch(r"[a-f0-9]{64}", str(payload["binding_fingerprint"]))
         or not isinstance(payload.get("source_snapshot_hash"), str)
         or not re.fullmatch(r"[a-f0-9]{64}", str(payload["source_snapshot_hash"]))
+        or schema_version == 2
+        and any(
+            not isinstance(payload.get(field), int)
+            or isinstance(payload.get(field), bool)
+            or not 0 <= int(payload[field]) <= limit
+            for field, limit in (
+                ("model_input_tokens", 100_000_000),
+                ("model_output_tokens", 100_000_000),
+                ("model_usage_unreported_attempts", 40),
+            )
+        )
     ):
         raise ValueError("Private workflow checkpoint is invalid.")
     try:
@@ -257,15 +442,196 @@ class RunAuditEvent(BaseModel):
     actor_role: AuditActorRole | None = None
 
 
+class ConfigurationAuditEvent(BaseModel):
+    """Secret-free record of a saved runner-configuration change."""
+
+    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+
+    event_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    occurred_at: str
+    changed_scopes: list[ConfigurationAuditScope] = Field(min_length=1, max_length=7)
+    actor_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    actor_role: AuditActorRole | None = None
+
+
 _SAFE_CASE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _manual_itsm_sync_task_id(provider_id: str) -> str:
+    task_ids = {
+        "jira-service-management": "jira-queue",
+        "servicenow": "servicenow-queue",
+    }
+    try:
+        return task_ids[provider_id]
+    except KeyError as exc:
+        raise ValueError("provider_id is not supported for manual queue synchronization.") from exc
+_SAFE_NODE_EVENT_REASON = re.compile(r"^[a-z_]{1,60}$")
+_WORKFLOW_NODE_EVENT_STATUSES = frozenset(
+    {"pending", "running", "completed", "skipped", "failed"}
+)
 _SAFE_CONTROL_PLANE_ID = re.compile(r"^[a-f0-9]{32}$")
+
+
+def encode_run_page_cursor(started_at: str | None, run_id: str) -> str:
+    if started_at is not None and (
+        not isinstance(started_at, str)
+        or not started_at
+        or len(started_at) > 64
+        or any(ord(char) < 32 for char in started_at)
+        or _trusted_utc_timestamp(started_at) is None
+    ):
+        raise ValueError("Run page timestamp is invalid.")
+    if not isinstance(run_id, str) or not _SAFE_RUN_ID.fullmatch(run_id):
+        raise ValueError("Run page identifier is invalid.")
+    payload = json.dumps(
+        {"v": 1, "started_at": started_at, "run_id": run_id},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_run_page_cursor(cursor: str) -> tuple[str | None, str]:
+    if not isinstance(cursor, str) or not 1 <= len(cursor) <= 256:
+        raise ValueError("Run page cursor is invalid.")
+    try:
+        encoded = cursor.encode("ascii")
+        padding = b"=" * ((4 - len(encoded) % 4) % 4)
+        payload = base64.b64decode(encoded + padding, altchars=b"-_", validate=True)
+        value = json.loads(payload)
+    except (
+        UnicodeEncodeError,
+        UnicodeDecodeError,
+        binascii.Error,
+        json.JSONDecodeError,
+    ) as exc:
+        raise ValueError("Run page cursor is invalid.") from exc
+    if not isinstance(value, dict) or set(value) != {"v", "started_at", "run_id"}:
+        raise ValueError("Run page cursor is invalid.")
+    if type(value["v"]) is not int or value["v"] != 1:
+        raise ValueError("Run page cursor version is unsupported.")
+    started_at = value["started_at"]
+    run_id = value["run_id"]
+    if started_at is not None and (
+        not isinstance(started_at, str)
+        or not started_at
+        or len(started_at) > 64
+        or any(ord(char) < 32 for char in started_at)
+        or _trusted_utc_timestamp(started_at) is None
+    ):
+        raise ValueError("Run page cursor is invalid.")
+    if not isinstance(run_id, str) or not _SAFE_RUN_ID.fullmatch(run_id):
+        raise ValueError("Run page cursor is invalid.")
+    if encode_run_page_cursor(started_at, run_id) != cursor:
+        raise ValueError("Run page cursor is not canonical.")
+    return started_at, run_id
 LOCAL_WORKSPACE_ID = "0" * 32
 DEFAULT_WORKSPACE_DAILY_MODEL_CALL_LIMIT = 500
+MAX_REVIEW_ENVELOPE_REQUESTS_PER_MINUTE = 30
+
+
+def _validate_workflow_node_event(
+    *,
+    run_id: str,
+    attempt: int,
+    sequence: int,
+    node_id: str,
+    node_type: str,
+    status: str,
+    reason_code: str | None,
+    output_size_bytes: int | None,
+    output_sha256: str | None,
+    recorded_at: datetime,
+) -> datetime:
+    if not isinstance(run_id, str) or not _SAFE_RUN_ID.fullmatch(run_id):
+        raise ValueError("run_id must be a short stable identifier.")
+    if not isinstance(node_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,80}", node_id):
+        raise ValueError("node_id must be a short stable identifier.")
+    if not isinstance(node_type, str) or node_type not in {
+        "ticket.trigger", "ticket.normalize", "support.triage", "knowledge.search",
+        "ai.agent", "review.verify", "review.human_approval", "itsm.publish",
+    }:
+        raise ValueError("node_type is unsupported.")
+    if attempt < 1 or sequence < 0 or status not in _WORKFLOW_NODE_EVENT_STATUSES:
+        raise ValueError("Workflow node event counters or status are invalid.")
+    if reason_code is not None and not _SAFE_NODE_EVENT_REASON.fullmatch(reason_code):
+        raise ValueError("Workflow node event reason code is invalid.")
+    if output_size_bytes is not None and (
+        type(output_size_bytes) is not int or output_size_bytes < 0
+    ):
+        raise ValueError("Workflow node output size is invalid.")
+    if output_sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", output_sha256):
+        raise ValueError("Workflow node output fingerprint is invalid.")
+    if (output_size_bytes is None) != (output_sha256 is None):
+        raise ValueError("Workflow node output size and fingerprint must be supplied together.")
+    if not isinstance(recorded_at, datetime) or recorded_at.tzinfo is None:
+        raise ValueError("Workflow node event time must include a timezone.")
+    return recorded_at.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class RunMetricsSnapshot:
+    """Aggregate run counters read without materializing ticket or draft payloads."""
+
+    workflow_runs: int
+    live_model_runs: int
+    live_model_calls: int
+    live_model_input_tokens: int
+    live_model_output_tokens: int
+    live_model_usage_unreported_attempts: int
+    drafts_passing_gate: int
+    reviewer_approved_runs: int
+    reviewer_edited_runs: int
+    reviewer_rejected_runs: int
+    public_replies_published: int
+    median_triage_ms: float | None
+
+
+@dataclass(frozen=True)
+class ProductSignalCandidate:
+    """Small, content-free projection for product trend summaries."""
+
+    case_id: str
+    category: str
+    confidence: float
+
+
+@dataclass(frozen=True)
+class CaseMetricsSnapshot:
+    total_cases: int
+    open_cases: int
+
+
+def _case_matches_query(case: CaseRecord, query: str | None) -> bool:
+    normalized = (query or "").strip().lower()
+    if not normalized:
+        return True
+    haystack = " ".join((case.id, case.title, case.requester, *case.tags)).lower()
+    return normalized in haystack
 
 
 class WorkspaceModelCallQuotaExceeded(RuntimeError):
     """Raised before a model request when the workspace's UTC-day budget is spent."""
+
+
+class ReviewEnvelopeRateLimitExceeded(RuntimeError):
+    """Raised before connector reads when a trusted device exceeds its review limit."""
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("The private review request rate limit was reached.")
+        self.retry_after_seconds = max(1, retry_after_seconds)
+
+
+def review_envelope_retry_after(oldest_created_at: datetime | str, now: datetime) -> int:
+    oldest = (
+        datetime.fromisoformat(oldest_created_at)
+        if isinstance(oldest_created_at, str)
+        else oldest_created_at
+    ).astimezone(UTC)
+    retry_at = oldest + timedelta(minutes=1)
+    return max(1, int((retry_at - now.astimezone(UTC)).total_seconds()) + 1)
 
 
 class RetentionPolicyVersionConflict(RuntimeError):
@@ -284,10 +650,32 @@ class WorkflowStateStore(Protocol):
     def check_ready(self) -> None: ...
     def bind_runner_identity(self, workspace_id: str, runner_id: str) -> None: ...
     def load_cases(self) -> dict[str, CaseRecord]: ...
+    def load_cases_by_ids(self, case_ids: list[str]) -> dict[str, CaseRecord]: ...
+    def load_cases_page(
+        self, *, limit: int, after_id: str | None = None, query: str | None = None,
+        fallback_cases: list[CaseRecord] | None = None,
+    ) -> CasePage: ...
+    def load_case_metrics_snapshot(
+        self, fallback_cases: list[CaseRecord] | None = None
+    ) -> CaseMetricsSnapshot: ...
     def load_case(self, case_id: str) -> CaseRecord | None: ...
     def load_runs(self) -> dict[str, WorkflowResult]: ...
+    def load_runs_page(
+        self, *, limit: int, after_started_at: str | None = None,
+        after_id: str | None = None, case_id: str | None = None,
+    ) -> WorkflowRunPage: ...
+    def load_run_metrics_snapshot(self) -> RunMetricsSnapshot: ...
+    def has_run_for_case(self, case_id: str) -> bool: ...
+    def has_ready_synthetic_workflow_run(
+        self, workflow_id: str, workflow_version: int, content_hash: str
+    ) -> bool: ...
+    def load_latest_product_signal_candidates(self) -> list[ProductSignalCandidate]: ...
     def load_run(self, run_id: str) -> WorkflowResult | None: ...
+    def load_latest_run_for_case(self, case_id: str) -> WorkflowResult | None: ...
     def save_case(self, case: CaseRecord) -> None: ...
+    def update_jira_triage_tag(
+        self, case_id: str, tag: str, enabled: bool, *, fallback_case: CaseRecord | None = None
+    ) -> CaseRecord | None: ...
     def preview_content_retention(
         self, retention_days: int, now: datetime
     ) -> dict[str, object]: ...
@@ -314,11 +702,30 @@ class WorkflowStateStore(Protocol):
         self, *, lease_owner: str, now: datetime, interval_seconds: int,
         lease_seconds: int = 120,
     ) -> dict[str, object]: ...
+    def claim_manual_itsm_sync(
+        self, *, provider_id: str, lease_owner: str, now: datetime,
+        lease_seconds: int = 120,
+    ) -> dict[str, object]: ...
+    def renew_manual_itsm_sync(
+        self, *, provider_id: str, lease_owner: str, now: datetime,
+        lease_seconds: int = 120,
+    ) -> bool: ...
+    def release_manual_itsm_sync(
+        self, *, provider_id: str, lease_owner: str,
+    ) -> bool: ...
+    def claim_periodic_task(
+        self, *, task_id: str, lease_owner: str, now: datetime,
+        interval_seconds: int, lease_seconds: int = 30,
+    ) -> dict[str, object]: ...
     def renew_jira_monitor_cycle(
         self, *, lease_owner: str, now: datetime, lease_seconds: int = 120,
     ) -> bool: ...
     def finish_jira_monitor_cycle(
         self, *, lease_owner: str, now: datetime, interval_seconds: int,
+    ) -> bool: ...
+    def finish_periodic_task(
+        self, *, task_id: str, lease_owner: str, now: datetime,
+        interval_seconds: int,
     ) -> bool: ...
     def save_run(
         self,
@@ -427,6 +834,24 @@ class WorkflowStateStore(Protocol):
         recorded_at: datetime | None = None,
     ) -> None: ...
     def list_execution_steps(self, run_id: str) -> list[dict[str, object]]: ...
+    def record_workflow_node_event(
+        self, *, run_id: str, attempt: int, sequence: int, node_id: str,
+        node_type: str, status: str, reason_code: str | None,
+        output_size_bytes: int | None, output_sha256: str | None,
+        recorded_at: datetime,
+    ) -> None: ...
+    def checkpoint_published_run_node_event(
+        self, *, idempotency_key: str, lease_owner: str, run_id: str,
+        attempt: int, sequence: int, node_id: str, node_type: str,
+        status: str, reason_code: str | None, output_size_bytes: int | None,
+        output_sha256: str | None, recorded_at: datetime,
+        lease_seconds: int = 3600,
+    ) -> bool: ...
+    def checkpoint_published_run_node_events(
+        self, *, idempotency_key: str, lease_owner: str,
+        events: list[dict[str, object]], lease_seconds: int = 3600,
+    ) -> bool: ...
+    def list_workflow_node_events(self, run_id: str) -> list[dict[str, object]]: ...
     def append_run_event(
         self, run_id: str, case_id: str, event_type: str,
         metadata: dict[str, object] | None = None,
@@ -438,6 +863,9 @@ class WorkflowStateStore(Protocol):
     def list_run_events(self, run_id: str) -> list[dict[str, object]]: ...
     def load_monitor_state(self) -> dict[str, object]: ...
     def save_monitor_state(self, state: dict[str, object]) -> None: ...
+    def save_monitor_status(self, status: dict[str, object]) -> None: ...
+    def load_runner_status(self, status_id: str) -> dict[str, object]: ...
+    def save_runner_status(self, status_id: str, status: dict[str, object]) -> None: ...
     def claim_run_event_outbox(
         self, *, lease_owner: str, now: datetime, limit: int = 50,
         lease_seconds: int = 60,
@@ -455,6 +883,42 @@ class WorkflowStateStore(Protocol):
     def reserve_workspace_model_calls(self, *, count: int, limit: int, now: datetime) -> int: ...
     def workspace_model_calls_today(self, now: datetime) -> int: ...
     def save_setup_validation(self, check_type: str, fingerprint: str, checked_at: datetime) -> None: ...
+    def append_configuration_audit_event(
+        self, changed_scopes: list[str], actor_metadata: dict[str, object] | None = None,
+        occurred_at: datetime | None = None, retention_hours: int | None = None,
+    ) -> dict[str, object]: ...
+    def list_configuration_audit_events(self, limit: int = 20) -> list[dict[str, object]]: ...
+    def create_review_device_bootstrap_token(
+        self, *, runner_id: str, token: str, created_at: datetime, expires_at: datetime
+    ) -> None: ...
+    def bootstrap_review_device(
+        self, *, runner_id: str, token: str, member_id: str, device_id: str,
+        request_id: str, ecdh_public_key: str, signing_public_key: str,
+        created_at: datetime, expires_at: datetime, actor_role: str,
+    ) -> dict[str, object]: ...
+    def enroll_review_device(
+        self, *, runner_id: str, member_id: str, device_id: str, request_id: str,
+        ecdh_public_key: str, signing_public_key: str,
+        created_at: datetime, expires_at: datetime, actor_role: str,
+    ) -> dict[str, object]: ...
+    def get_review_device(
+        self, *, runner_id: str, device_id: str
+    ) -> dict[str, object] | None: ...
+    def list_review_devices(
+        self, *, runner_id: str, member_id: str | None = None
+    ) -> list[dict[str, object]]: ...
+    def approve_review_device(
+        self, *, runner_id: str, device_id: str, request_id: str,
+        approver_device_id: str, approver_member_id: str, approver_role: str, now: datetime,
+    ) -> dict[str, object]: ...
+    def revoke_review_device(
+        self, *, runner_id: str, device_id: str, actor_member_id: str,
+        actor_role: str, now: datetime,
+    ) -> dict[str, object]: ...
+    def claim_review_envelope_request(
+        self, *, runner_id: str, member_id: str, device_id: str, run_id: str, request_id: str,
+        approval_version: int, source_snapshot_hash: str, expires_at: datetime, now: datetime,
+    ) -> bool: ...
     def load_setup_validation(self, check_type: str) -> dict[str, object] | None: ...
     def clear_setup_validation(self, check_type: str) -> None: ...
     def save_model_draft_validation(self, fingerprint: str, checked_at: datetime) -> None: ...
@@ -523,8 +987,9 @@ class LocalStore:
     def _migrate_and_create_schema(cls, connection: sqlite3.Connection) -> None:
         tables = (
             "cases", "runner_identity", "runs", "published_run_claims", "auto_triage_claims", "monitor_cycle_claims",
-            "model_review_claims", "workflow_execution_steps", "private_run_checkpoints",
-            "run_events", "run_event_outbox", "monitor_state", "ticket_reply_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage", "content_retention_policies", "content_retention_policy_events",
+            "model_review_claims", "workflow_execution_steps", "workflow_node_events", "private_run_checkpoints",
+            "run_events", "run_event_outbox", "monitor_state", "ticket_reply_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage", "content_retention_policies", "content_retention_policy_events", "content_purge_tombstones", "configuration_audit_events",
+            "review_devices", "review_device_bootstrap_tokens", "review_envelope_requests",
         )
         legacy: set[str] = set()
         legacy_workspace_id: str | None = None
@@ -582,6 +1047,13 @@ class LocalStore:
                 status TEXT NOT NULL CHECK(status IN ('complete','review','warning','pending','failed')),
                 elapsed_ms INTEGER NOT NULL, recorded_at TEXT NOT NULL,
                 PRIMARY KEY(workspace_id,run_id,attempt,ordinal))""",
+            """CREATE TABLE IF NOT EXISTS workflow_node_events (
+                workspace_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL CHECK(attempt>0),
+                sequence INTEGER NOT NULL CHECK(sequence>=0), node_id TEXT NOT NULL, node_type TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','running','completed','skipped','failed')),
+                reason_code TEXT, output_size_bytes INTEGER CHECK(output_size_bytes IS NULL OR output_size_bytes>=0),
+                output_sha256 TEXT, recorded_at TEXT NOT NULL,
+                PRIMARY KEY(workspace_id,run_id,attempt,sequence))""",
             """CREATE TABLE IF NOT EXISTS private_run_checkpoints (
                 workspace_id TEXT NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL,
                 binding_fingerprint TEXT NOT NULL, source_snapshot_hash TEXT NOT NULL,
@@ -589,7 +1061,8 @@ class LocalStore:
                 PRIMARY KEY(workspace_id,run_id))""",
             """CREATE TABLE IF NOT EXISTS run_events (
                 workspace_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_id TEXT NOT NULL,
-                run_id TEXT NOT NULL, case_id TEXT NOT NULL, event_type TEXT NOT NULL,
+                run_id TEXT NOT NULL, case_id TEXT NOT NULL,
+                case_ref_version INTEGER NOT NULL DEFAULT 0 CHECK(case_ref_version IN (0,1)), event_type TEXT NOT NULL,
                 occurred_at TEXT NOT NULL, from_status TEXT, to_status TEXT,
                 decision_version INTEGER, score REAL, outcome TEXT, model_calls_delta INTEGER,
                 actor_id TEXT, actor_role TEXT, PRIMARY KEY(workspace_id,sequence),
@@ -607,6 +1080,29 @@ class LocalStore:
             "CREATE TABLE IF NOT EXISTS workspace_model_usage (workspace_id TEXT NOT NULL, usage_day TEXT NOT NULL, calls_reserved INTEGER NOT NULL CHECK(calls_reserved>=0), PRIMARY KEY(workspace_id,usage_day))",
             "CREATE TABLE IF NOT EXISTS content_retention_policies (workspace_id TEXT PRIMARY KEY, retention_days INTEGER CHECK(retention_days IS NULL OR retention_days BETWEEN 1 AND 3650), version INTEGER NOT NULL CHECK(version>=1), updated_at TEXT NOT NULL, updated_by TEXT)",
             "CREATE TABLE IF NOT EXISTS content_retention_policy_events (workspace_id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>=1), retention_days INTEGER CHECK(retention_days IS NULL OR retention_days BETWEEN 1 AND 3650), occurred_at TEXT NOT NULL, actor_id TEXT, PRIMARY KEY(workspace_id,version))",
+            "CREATE TABLE IF NOT EXISTS content_purge_tombstones (workspace_id TEXT NOT NULL, case_ref TEXT NOT NULL, key_check TEXT NOT NULL, policy_version INTEGER NOT NULL CHECK(policy_version>=1), purged_at TEXT NOT NULL, PRIMARY KEY(workspace_id,case_ref))",
+            "CREATE TABLE IF NOT EXISTS configuration_audit_events (workspace_id TEXT NOT NULL, event_id TEXT NOT NULL, occurred_at TEXT NOT NULL, changed_scopes TEXT NOT NULL, actor_id TEXT, actor_role TEXT, PRIMARY KEY(workspace_id,event_id))",
+            "CREATE INDEX IF NOT EXISTS configuration_audit_by_workspace_time ON configuration_audit_events(workspace_id,occurred_at,event_id)",
+            """CREATE TABLE IF NOT EXISTS review_devices (
+                workspace_id TEXT NOT NULL, runner_id TEXT NOT NULL, device_id TEXT NOT NULL,
+                member_id TEXT NOT NULL, ecdh_public_key TEXT NOT NULL, signing_public_key TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','approved','revoked')),
+                request_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+                approved_by_device_id TEXT, approved_at TEXT, revoked_at TEXT,
+                PRIMARY KEY(workspace_id,runner_id,device_id),
+                UNIQUE(workspace_id,runner_id,request_id))""",
+            """CREATE TABLE IF NOT EXISTS review_device_bootstrap_tokens (
+                workspace_id TEXT NOT NULL, runner_id TEXT NOT NULL, token_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL, expires_at TEXT NOT NULL, consumed_at TEXT,
+                PRIMARY KEY(workspace_id,runner_id,token_hash))""",
+            """CREATE TABLE IF NOT EXISTS review_envelope_requests (
+                workspace_id TEXT NOT NULL, runner_id TEXT NOT NULL, device_id TEXT NOT NULL,
+                run_id TEXT NOT NULL, request_id TEXT NOT NULL, created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                PRIMARY KEY(workspace_id,runner_id,device_id,request_id))""",
+            "CREATE INDEX IF NOT EXISTS review_envelope_requests_expiry ON review_envelope_requests(workspace_id,expires_at)",
+            "CREATE INDEX IF NOT EXISTS review_envelope_requests_by_device_time ON review_envelope_requests(workspace_id,runner_id,device_id,created_at)",
+            "CREATE INDEX IF NOT EXISTS review_devices_by_member_status ON review_devices(workspace_id,runner_id,member_id,status)",
             """CREATE TABLE IF NOT EXISTS ticket_reply_claims (
                 workspace_id TEXT NOT NULL, run_id TEXT NOT NULL, case_id TEXT NOT NULL,
                 request_fingerprint TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('attempting','published')),
@@ -645,7 +1141,24 @@ class LocalStore:
             "CREATE INDEX IF NOT EXISTS cases_retention_created ON cases(workspace_id,source_created_at)"
         )
         connection.execute(
+            "CREATE INDEX IF NOT EXISTS published_run_claims_active_case ON published_run_claims(workspace_id,case_id,lease_until) WHERE state='running'"
+        )
+        connection.execute(
             "CREATE INDEX IF NOT EXISTS runs_retention_terminal ON runs(workspace_id,terminal_at)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS runs_workspace_started_id ON runs(workspace_id,started_at DESC,id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS runs_by_case_latest "
+            "ON runs(workspace_id,json_extract(payload,'$.case_id'),started_at DESC,id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS runs_synthetic_workflow_readiness "
+            "ON runs(workspace_id,json_extract(payload,'$.workflow_id'),"
+            "json_extract(payload,'$.workflow_version'),"
+            "json_extract(payload,'$.workflow_content_hash'),"
+            "json_extract(payload,'$.execution_mode'),json_extract(payload,'$.status'))"
         )
         if "model_calls_reserved" not in cls._table_columns(connection, "published_run_claims"):
             connection.execute(
@@ -655,6 +1168,44 @@ class LocalStore:
             connection.execute(
                 "ALTER TABLE run_event_outbox ADD COLUMN authorization_paused INTEGER NOT NULL DEFAULT 0"
             )
+        if "case_ref_version" not in cls._table_columns(connection, "run_events"):
+            connection.execute(
+                "ALTER TABLE run_events ADD COLUMN case_ref_version INTEGER NOT NULL DEFAULT 0 CHECK(case_ref_version IN (0,1))"
+            )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS run_events_case_reference_migration ON run_events(case_ref_version,workspace_id,case_id)"
+        )
+
+        audit_hash_key = _runner_audit_hash_key()
+        if audit_hash_key is not None:
+            legacy_refs = connection.execute(
+                "SELECT DISTINCT workspace_id,case_id FROM run_events WHERE case_ref_version=0"
+            ).fetchall()
+            known_case_refs_by_workspace: dict[str, set[str]] = {}
+            for legacy_ref in legacy_refs:
+                workspace_id = str(legacy_ref["workspace_id"])
+                source_case_id = str(legacy_ref["case_id"])
+                if workspace_id not in known_case_refs_by_workspace:
+                    known_case_refs_by_workspace[workspace_id] = {
+                        runner_case_reference(audit_hash_key, workspace_id, str(case[0]))
+                        for case in connection.execute(
+                            "SELECT id FROM cases WHERE workspace_id=?", (workspace_id,)
+                        ).fetchall()
+                    }
+                known_case_refs = known_case_refs_by_workspace[workspace_id]
+                if source_case_id in known_case_refs:
+                    connection.execute(
+                        "UPDATE run_events SET case_ref_version=1 WHERE workspace_id=? AND case_id=? AND case_ref_version=0",
+                        (workspace_id, source_case_id),
+                    )
+                    continue
+                pseudonymous_ref = runner_case_reference(
+                    audit_hash_key, workspace_id, source_case_id
+                )
+                connection.execute(
+                    "UPDATE run_events SET case_id=?,case_ref_version=1 WHERE workspace_id=? AND case_id=? AND case_ref_version=0",
+                    (pseudonymous_ref, workspace_id, source_case_id),
+                )
 
         if "runner_identity" in legacy:
             connection.execute(
@@ -782,7 +1333,7 @@ class LocalStore:
         for table in legacy:
             connection.execute(f'DROP TABLE "legacy_{table}"')
         connection.execute("DELETE FROM runtime_schema_meta")
-        connection.execute("INSERT INTO runtime_schema_meta(version) VALUES (3)")
+        connection.execute("INSERT INTO runtime_schema_meta(version) VALUES (4)")
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10)
@@ -821,8 +1372,9 @@ class LocalStore:
                 if prior_authenticated_binding is None:
                     for table in (
                         "cases", "runs", "published_run_claims", "model_review_claims",
-                        "workflow_execution_steps", "private_run_checkpoints", "run_events",
-                        "run_event_outbox", "monitor_state", "ticket_reply_claims", "auto_triage_claims", "monitor_cycle_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage",
+                        "workflow_execution_steps", "workflow_node_events", "private_run_checkpoints", "run_events",
+                        "run_event_outbox", "monitor_state", "ticket_reply_claims", "auto_triage_claims", "monitor_cycle_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage", "configuration_audit_events",
+                        "review_devices", "review_device_bootstrap_tokens", "review_envelope_requests",
                     ):
                         connection.execute(
                             f'UPDATE "{table}" SET workspace_id=? WHERE workspace_id=?',
@@ -843,6 +1395,86 @@ class LocalStore:
         finally:
             connection.close()
 
+    def claim_periodic_task(
+        self,
+        *,
+        task_id: str,
+        lease_owner: str,
+        now: datetime,
+        interval_seconds: int,
+        lease_seconds: int = 30,
+    ) -> dict[str, object]:
+        if not _SAFE_RUN_ID.fullmatch(task_id) or not _SAFE_RUN_ID.fullmatch(lease_owner):
+            raise ValueError("task_id and lease_owner must be short stable identifiers.")
+        if not 1 <= interval_seconds <= 3600 or not 1 <= lease_seconds <= 3600:
+            raise ValueError("Task interval and lease limits are invalid.")
+        now_utc = now.astimezone(UTC)
+        now_value = now_utc.isoformat()
+        lease_until = (now_utc + timedelta(seconds=lease_seconds)).isoformat()
+        scheduled_next_poll = (now_utc + timedelta(seconds=interval_seconds)).isoformat()
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT lease_until, next_poll_at FROM monitor_cycle_claims "
+                "WHERE workspace_id=? AND id=?",
+                (self.workspace_id, task_id),
+            ).fetchone()
+            if row is not None:
+                active_until = row["lease_until"]
+                if active_until is not None and active_until > now_value:
+                    connection.commit()
+                    return {"state": "busy", "lease_until": active_until}
+                next_poll_at = row["next_poll_at"]
+                if next_poll_at is not None and next_poll_at > now_value:
+                    connection.commit()
+                    return {"state": "not_due", "next_poll_at": next_poll_at}
+                connection.execute(
+                    "UPDATE monitor_cycle_claims SET lease_owner=?, lease_until=?, next_poll_at=? "
+                    "WHERE workspace_id=? AND id=?",
+                    (lease_owner, lease_until, scheduled_next_poll, self.workspace_id, task_id),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO monitor_cycle_claims(workspace_id,id,lease_owner,lease_until,next_poll_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (self.workspace_id, task_id, lease_owner, lease_until, scheduled_next_poll),
+                )
+            connection.commit()
+            return {"state": "acquired", "lease_owner": lease_owner, "lease_until": lease_until}
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def finish_periodic_task(
+        self,
+        *,
+        task_id: str,
+        lease_owner: str,
+        now: datetime,
+        interval_seconds: int,
+    ) -> bool:
+        if not _SAFE_RUN_ID.fullmatch(task_id) or not _SAFE_RUN_ID.fullmatch(lease_owner):
+            raise ValueError("task_id and lease_owner must be short stable identifiers.")
+        if not 1 <= interval_seconds <= 3600:
+            raise ValueError("interval_seconds must be between 1 and 3600.")
+        now_utc = now.astimezone(UTC)
+        with closing(self._connect()) as connection:
+            cursor = connection.execute(
+                "UPDATE monitor_cycle_claims SET lease_owner=NULL, lease_until=NULL, next_poll_at=? "
+                "WHERE workspace_id=? AND id=? AND lease_owner=?",
+                (
+                    (now_utc + timedelta(seconds=interval_seconds)).isoformat(),
+                    self.workspace_id,
+                    task_id,
+                    lease_owner,
+                ),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
     def load_cases(self) -> dict[str, CaseRecord]:
         with closing(self._connect()) as connection:
             rows = connection.execute(
@@ -850,6 +1482,96 @@ class LocalStore:
                 (self.workspace_id,),
             ).fetchall()
         return {row[0]: CaseRecord.model_validate_json(row[1]) for row in rows}
+
+    def load_cases_by_ids(self, case_ids: list[str]) -> dict[str, CaseRecord]:
+        if not case_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(case_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                f"SELECT id,payload FROM cases WHERE workspace_id=? AND id IN ({placeholders})",
+                (self.workspace_id, *unique_ids),
+            ).fetchall()
+        return {row["id"]: CaseRecord.model_validate_json(row["payload"]) for row in rows}
+
+    def load_cases_page(
+        self, *, limit: int, after_id: str | None = None, query: str | None = None,
+        fallback_cases: list[CaseRecord] | None = None,
+    ) -> CasePage:
+        if not 1 <= limit <= 100:
+            raise ValueError("Case page size must be from 1 to 100.")
+        search = (query or "").strip()
+        fallback_candidates = [
+            case for case in (fallback_cases or [])
+            if (after_id is None or case.id < after_id) and _case_matches_query(case, search)
+        ]
+        persisted_fallbacks = self.load_cases_by_ids(
+            [case.id for case in (fallback_cases or [])]
+        )
+        fallback_candidates = [
+            case for case in fallback_candidates if case.id not in persisted_fallbacks
+        ]
+        after_clause = " AND id<?" if after_id else ""
+        search_clause = (
+            " AND instr(lower(id || ' ' || coalesce(json_extract(payload,'$.title'),'') || ' ' "
+            "|| coalesce(json_extract(payload,'$.requester'),'') || ' ' "
+            "|| coalesce(json_extract(payload,'$.tags'),'')),lower(?))>0"
+            if search else ""
+        )
+        parameters: list[object] = [self.workspace_id]
+        if after_id:
+            parameters.append(after_id)
+        if search:
+            parameters.append(search)
+        parameters.append(limit + len(fallback_candidates) + 1)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT id,payload FROM cases WHERE workspace_id=?"
+                f"{after_clause}{search_clause} ORDER BY id DESC LIMIT ?",
+                parameters,
+            ).fetchall()
+        candidates = [
+            CaseRecord.model_validate_json(row["payload"]) for row in rows
+        ] + fallback_candidates
+        candidates.sort(key=lambda case: case.id, reverse=True)
+        items = candidates[:limit]
+        return CasePage(
+            items=items,
+            next_cursor=items[-1].id if len(candidates) > limit and items else None,
+        )
+
+    def load_case_metrics_snapshot(
+        self, fallback_cases: list[CaseRecord] | None = None
+    ) -> CaseMetricsSnapshot:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT COUNT(*) AS total_cases,
+                    COALESCE(SUM(CASE WHEN lower(trim(json_extract(payload,'$.status'))) NOT IN ('closed','resolved','done') THEN 1 ELSE 0 END),0) AS open_cases
+                    FROM cases WHERE workspace_id=?""",
+                (self.workspace_id,),
+            ).fetchone()
+            fallback_ids = list(dict.fromkeys(case.id for case in (fallback_cases or [])))
+            if fallback_ids:
+                placeholders = ",".join("?" for _ in fallback_ids)
+                existing = {
+                    row["id"] for row in connection.execute(
+                        f"SELECT id FROM cases WHERE workspace_id=? AND id IN ({placeholders})",
+                        (self.workspace_id, *fallback_ids),
+                    ).fetchall()
+                }
+            else:
+                existing = set()
+        missing_fallbacks = [
+            case for case in (fallback_cases or []) if case.id not in existing
+        ]
+        return CaseMetricsSnapshot(
+            total_cases=int(row["total_cases"]) + len(missing_fallbacks),
+            open_cases=int(row["open_cases"]) + sum(
+                case.status.strip().lower() not in {"closed", "resolved", "done"}
+                for case in missing_fallbacks
+            ),
+        )
 
     def load_case(self, case_id: str) -> CaseRecord | None:
         with closing(self._connect()) as connection:
@@ -867,11 +1589,160 @@ class LocalStore:
             ).fetchall()
         return {row[0]: WorkflowResult.model_validate_json(row[1]) for row in rows}
 
+    def load_runs_page(
+        self, *, limit: int, after_started_at: str | None = None,
+        after_id: str | None = None, case_id: str | None = None,
+    ) -> WorkflowRunPage:
+        if not 1 <= limit <= 100:
+            raise ValueError("Run page size must be from 1 to 100.")
+        if case_id is not None and not _SAFE_CASE_ID.fullmatch(case_id):
+            raise ValueError("Run page case identifier is invalid.")
+        if after_id is None and after_started_at is not None:
+            raise ValueError("Run page cursor is incomplete.")
+        if after_id is not None and not _SAFE_RUN_ID.fullmatch(after_id):
+            raise ValueError("Run page cursor identifier is invalid.")
+        clauses = ["workspace_id=?"]
+        parameters: list[object] = [self.workspace_id]
+        if case_id is not None:
+            clauses.append("json_extract(payload,'$.case_id')=?")
+            parameters.append(case_id)
+        if after_id is not None:
+            if after_started_at is None:
+                clauses.append("started_at IS NULL AND id<?")
+                parameters.append(after_id)
+            else:
+                if len(after_started_at) > 64 or any(
+                    ord(char) < 32 for char in after_started_at
+                ):
+                    raise ValueError("Run page cursor timestamp is invalid.")
+                clauses.append(
+                    "(started_at<? OR (started_at=? AND id<?) OR started_at IS NULL)"
+                )
+                parameters.extend((after_started_at, after_started_at, after_id))
+        parameters.append(limit + 1)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT id,payload,started_at FROM runs WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY started_at DESC,id DESC LIMIT ?",
+                parameters,
+            ).fetchall()
+        selected = rows[:limit]
+        items = [WorkflowResult.model_validate_json(row["payload"]) for row in selected]
+        next_cursor = (
+            encode_run_page_cursor(selected[-1]["started_at"], selected[-1]["id"])
+            if len(rows) > limit and selected
+            else None
+        )
+        return WorkflowRunPage(items=items, next_cursor=next_cursor)
+
+    def load_run_metrics_snapshot(self) -> RunMetricsSnapshot:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT COUNT(*) AS workflow_runs,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.provider_mode')='live' THEN 1 ELSE 0 END),0) AS live_model_runs,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.provider_mode')='live' THEN json_extract(payload,'$.model_calls') ELSE 0 END),0) AS live_model_calls,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.provider_mode')='live' THEN json_extract(payload,'$.model_input_tokens') ELSE 0 END),0) AS live_model_input_tokens,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.provider_mode')='live' THEN json_extract(payload,'$.model_output_tokens') ELSE 0 END),0) AS live_model_output_tokens,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.provider_mode')='live' THEN COALESCE(json_extract(payload,'$.model_usage_unreported_attempts'),MIN(COALESCE(json_extract(payload,'$.model_calls'),0),40)) ELSE 0 END),0) AS live_model_usage_unreported_attempts,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.score')>=9 THEN 1 ELSE 0 END),0) AS drafts_passing_gate,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.status')='approved' THEN 1 ELSE 0 END),0) AS reviewer_approved_runs,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.human_edited')=1 THEN 1 ELSE 0 END),0) AS reviewer_edited_runs,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.status')='rejected' THEN 1 ELSE 0 END),0) AS reviewer_rejected_runs,
+                    COALESCE(SUM(CASE WHEN json_extract(payload,'$.ticket_comment_published')=1 THEN 1 ELSE 0 END),0) AS public_replies_published
+                    FROM runs WHERE workspace_id=?""",
+                (self.workspace_id,),
+            ).fetchone()
+            median_row = connection.execute(
+                """WITH ordered AS (
+                    SELECT CAST(json_extract(payload,'$.elapsed_ms') AS REAL) AS elapsed_ms,
+                        ROW_NUMBER() OVER (ORDER BY CAST(json_extract(payload,'$.elapsed_ms') AS REAL)) AS position,
+                        COUNT(*) OVER () AS total
+                    FROM runs WHERE workspace_id=?
+                )
+                SELECT AVG(elapsed_ms) AS median_ms FROM ordered
+                WHERE position IN ((total+1)/2, (total+2)/2)""",
+                (self.workspace_id,),
+            ).fetchone()
+        metric_names = (
+            "workflow_runs", "live_model_runs", "live_model_calls",
+            "live_model_input_tokens", "live_model_output_tokens",
+            "live_model_usage_unreported_attempts", "drafts_passing_gate",
+            "reviewer_approved_runs", "reviewer_edited_runs",
+            "reviewer_rejected_runs", "public_replies_published",
+        )
+        return RunMetricsSnapshot(
+            **{name: int(row[name] or 0) for name in metric_names},
+            median_triage_ms=(
+                float(median_row["median_ms"])
+                if median_row["median_ms"] is not None else None
+            ),
+        )
+
+    def has_run_for_case(self, case_id: str) -> bool:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT 1 FROM runs WHERE workspace_id=? "
+                "AND json_extract(payload,'$.case_id')=? LIMIT 1",
+                (self.workspace_id, case_id),
+            ).fetchone()
+        return row is not None
+
+    def has_ready_synthetic_workflow_run(
+        self, workflow_id: str, workflow_version: int, content_hash: str
+    ) -> bool:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT 1 FROM runs WHERE workspace_id=? "
+                "AND json_extract(payload,'$.execution_mode')='synthetic_test' "
+                "AND json_extract(payload,'$.workflow_id')=? "
+                "AND json_extract(payload,'$.workflow_version')=? "
+                "AND json_extract(payload,'$.workflow_content_hash')=? "
+                "AND json_extract(payload,'$.status')='awaiting_human' LIMIT 1",
+                (self.workspace_id, workflow_id, workflow_version, content_hash),
+            ).fetchone()
+        return row is not None
+
+    def load_latest_product_signal_candidates(self) -> list[ProductSignalCandidate]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """WITH ranked AS (
+                    SELECT json_extract(payload,'$.case_id') AS case_id,
+                        json_extract(payload,'$.category') AS category,
+                        json_extract(payload,'$.confidence') AS confidence,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY json_extract(payload,'$.case_id')
+                            ORDER BY started_at DESC NULLS LAST,id DESC
+                        ) AS rank
+                    FROM runs WHERE workspace_id=?
+                        AND json_extract(payload,'$.status')<>'failed'
+                ) SELECT case_id,category,confidence FROM ranked WHERE rank=1""",
+                (self.workspace_id,),
+            ).fetchall()
+        return [
+            ProductSignalCandidate(
+                case_id=str(row["case_id"]),
+                category=str(row["category"] or ""),
+                confidence=float(row["confidence"] or 0),
+            )
+            for row in rows
+        ]
+
     def load_run(self, run_id: str) -> WorkflowResult | None:
         with closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run_id),
+            ).fetchone()
+        return WorkflowResult.model_validate_json(row[0]) if row is not None else None
+
+    def load_latest_run_for_case(self, case_id: str) -> WorkflowResult | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT payload FROM runs WHERE workspace_id=? "
+                "AND json_extract(payload,'$.case_id')=? "
+                "ORDER BY started_at DESC NULLS LAST,id DESC LIMIT 1",
+                (self.workspace_id, case_id),
             ).fetchone()
         return WorkflowResult.model_validate_json(row[0]) if row is not None else None
 
@@ -967,6 +1838,9 @@ class LocalStore:
                 return "active", run
             delta = int(claim["reserved_calls"])
             run.model_calls += delta
+            run.model_usage_unreported_attempts = min(
+                40, run.model_usage_unreported_attempts + delta
+            )
             connection.execute(
                 "UPDATE runs SET payload=? WHERE workspace_id=? AND id=?",
                 (run.model_dump_json(), self.workspace_id, run_id),
@@ -1015,7 +1889,7 @@ class LocalStore:
         now: datetime,
         lease_seconds: int = 300,
     ) -> dict[str, object]:
-        """Reserve one published run atomically; expired workers are fenced by owner."""
+        """Reserve one published run per case; expired workers are fenced by owner."""
         for value, label in (
             (idempotency_key, "idempotency_key"),
             (proposed_run_id, "run_id"),
@@ -1035,6 +1909,7 @@ class LocalStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(connection, self.workspace_id, case_id, "?")
             row = connection.execute(
                 "SELECT * FROM published_run_claims WHERE workspace_id=? AND idempotency_key = ?",
                 (self.workspace_id, idempotency_key),
@@ -1053,13 +1928,24 @@ class LocalStore:
                 attempt = int(row["attempt"]) + 1
                 run_id = row["run_id"]
                 model_calls_reserved = int(row["model_calls_reserved"])
+            competing = connection.execute(
+                "SELECT 1 FROM published_run_claims WHERE workspace_id=? AND case_id=? "
+                "AND idempotency_key<>? AND state='running' AND lease_until>? LIMIT 1",
+                (self.workspace_id, case_id, idempotency_key, now_value),
+            ).fetchone()
+            if competing is not None:
+                connection.commit()
+                return {"state": "case_in_progress"}
+            if row is not None and row["state"] != "completed" and not (
+                row["state"] == "running" and row["lease_until"] and row["lease_until"] > now_value
+            ):
                 connection.execute(
                     """UPDATE published_run_claims
                        SET state='running', lease_owner=?, lease_until=?, attempt=?, updated_at=?
                        WHERE workspace_id=? AND idempotency_key=?""",
                     (lease_owner, lease_until, attempt, now_value, self.workspace_id, idempotency_key),
                 )
-            else:
+            elif row is None:
                 attempt = 1
                 run_id = proposed_run_id
                 model_calls_reserved = 0
@@ -1251,11 +2137,9 @@ class LocalStore:
             "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
             (self.workspace_id, run.id),
         ).fetchone()
-        current = (
-            WorkflowResult.model_validate_json(stored[0])
-            if stored is not None
-            else run.model_copy(deep=True)
-        )
+        if stored is None:
+            raise ValueError("The durable workflow run required for this Jira reply is missing.")
+        current = WorkflowResult.model_validate_json(stored[0])
         if (
             current.status not in {"approved", "edited"}
             or current.approval_version != run.approval_version
@@ -1505,6 +2389,18 @@ class LocalStore:
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                claim = connection.execute(
+                    "SELECT case_id FROM published_run_claims "
+                    "WHERE workspace_id=? AND idempotency_key=? AND run_id=? "
+                    "AND lease_owner=? AND attempt=? AND state='running' AND lease_until>?",
+                    (self.workspace_id, idempotency_key, run_id, lease_owner, attempt, now_value),
+                ).fetchone()
+                if claim is None:
+                    connection.rollback()
+                    return False
+                _ensure_case_not_purged(
+                    connection, self.workspace_id, str(claim["case_id"]), "?"
+                )
                 cursor = connection.execute(
                     """UPDATE published_run_claims
                        SET lease_until=?, updated_at=?
@@ -1628,37 +2524,47 @@ class LocalStore:
                 raise
         return max(0, deleted)
 
-    def update_private_run_checkpoint_retention(self, retention_hours: int) -> int:
-        """Apply a shorter retention window to existing workspace checkpoints."""
+    @staticmethod
+    def _apply_private_run_checkpoint_retention(
+        connection: sqlite3.Connection,
+        workspace_id: str,
+        retention_hours: int,
+        now: datetime,
+    ) -> int:
         if not 1 <= retention_hours <= 24:
             raise ValueError("Private checkpoint retention must be from 1 to 24 hours.")
-        now = datetime.now(UTC)
+        rows = connection.execute(
+            "SELECT run_id, updated_at, expires_at FROM private_run_checkpoints WHERE workspace_id=?",
+            (workspace_id,),
+        ).fetchall()
+        for row in rows:
+            updated_at = datetime.fromisoformat(str(row["updated_at"]))
+            candidate_expiry = (
+                updated_at + timedelta(hours=retention_hours)
+            ).astimezone(UTC).isoformat()
+            existing_expiry = datetime.fromisoformat(str(row["expires_at"]))
+            expires_at = min(
+                existing_expiry.astimezone(UTC),
+                datetime.fromisoformat(candidate_expiry),
+            ).isoformat()
+            connection.execute(
+                "UPDATE private_run_checkpoints SET expires_at=? WHERE workspace_id=? AND run_id=?",
+                (expires_at, workspace_id, row["run_id"]),
+            )
+        cursor = connection.execute(
+            "DELETE FROM private_run_checkpoints WHERE workspace_id=? AND expires_at<=?",
+            (workspace_id, now.astimezone(UTC).isoformat()),
+        )
+        return max(0, cursor.rowcount)
+
+    def update_private_run_checkpoint_retention(self, retention_hours: int) -> int:
+        """Apply a shorter retention window to existing workspace checkpoints."""
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
-                rows = connection.execute(
-                    "SELECT run_id, updated_at, expires_at FROM private_run_checkpoints WHERE workspace_id=?",
-                    (self.workspace_id,),
-                ).fetchall()
-                for row in rows:
-                    updated_at = datetime.fromisoformat(str(row["updated_at"]))
-                    candidate_expiry = (
-                        updated_at + timedelta(hours=retention_hours)
-                    ).astimezone(UTC).isoformat()
-                    existing_expiry = datetime.fromisoformat(str(row["expires_at"]))
-                    expires_at = min(
-                        existing_expiry.astimezone(UTC),
-                        datetime.fromisoformat(candidate_expiry),
-                    ).isoformat()
-                    connection.execute(
-                        "UPDATE private_run_checkpoints SET expires_at=? WHERE workspace_id=? AND run_id=?",
-                        (expires_at, self.workspace_id, row["run_id"]),
-                    )
-                cursor = connection.execute(
-                    "DELETE FROM private_run_checkpoints WHERE workspace_id=? AND expires_at<=?",
-                    (self.workspace_id, now.isoformat()),
+                deleted = self._apply_private_run_checkpoint_retention(
+                    connection, self.workspace_id, retention_hours, datetime.now(UTC)
                 )
-                deleted = max(0, cursor.rowcount)
                 connection.commit()
                 return deleted
             except Exception:
@@ -1673,8 +2579,206 @@ class LocalStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def record_workflow_node_event(
+        self,
+        *,
+        run_id: str,
+        attempt: int,
+        sequence: int,
+        node_id: str,
+        node_type: str,
+        status: str,
+        reason_code: str | None,
+        output_size_bytes: int | None,
+        output_sha256: str | None,
+        recorded_at: datetime,
+    ) -> None:
+        occurred_at = _validate_workflow_node_event(
+            run_id=run_id,
+            attempt=attempt,
+            sequence=sequence,
+            node_id=node_id,
+            node_type=node_type,
+            status=status,
+            reason_code=reason_code,
+            output_size_bytes=output_size_bytes,
+            output_sha256=output_sha256,
+            recorded_at=recorded_at,
+        )
+        with closing(self._connect()) as connection:
+            connection.execute(
+                """INSERT INTO workflow_node_events(
+                       workspace_id,run_id,attempt,sequence,node_id,node_type,status,
+                       reason_code,output_size_bytes,output_sha256,recorded_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    self.workspace_id, run_id, attempt, sequence, node_id, node_type,
+                    status, reason_code, output_size_bytes, output_sha256, occurred_at.isoformat(),
+                ),
+            )
+            connection.commit()
+
+    def checkpoint_published_run_node_event(
+        self,
+        *,
+        idempotency_key: str,
+        lease_owner: str,
+        run_id: str,
+        attempt: int,
+        sequence: int,
+        node_id: str,
+        node_type: str,
+        status: str,
+        reason_code: str | None,
+        output_size_bytes: int | None,
+        output_sha256: str | None,
+        recorded_at: datetime,
+        lease_seconds: int = 3600,
+    ) -> bool:
+        occurred_at = _validate_workflow_node_event(
+            run_id=run_id,
+            attempt=attempt,
+            sequence=sequence,
+            node_id=node_id,
+            node_type=node_type,
+            status=status,
+            reason_code=reason_code,
+            output_size_bytes=output_size_bytes,
+            output_sha256=output_sha256,
+            recorded_at=recorded_at,
+        )
+        for value, label in ((idempotency_key, "idempotency_key"), (lease_owner, "lease_owner")):
+            if not isinstance(value, str) or not _SAFE_RUN_ID.fullmatch(value):
+                raise ValueError(f"{label} must be a short stable identifier.")
+        if not 1 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 1 and 3600.")
+        lease_until = (occurred_at + timedelta(seconds=lease_seconds)).isoformat()
+        now_text = occurred_at.isoformat()
+        with closing(self._connect()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """UPDATE published_run_claims SET lease_until=?,updated_at=?
+                       WHERE workspace_id=? AND idempotency_key=? AND run_id=? AND lease_owner=?
+                         AND attempt=? AND state='running' AND lease_until>?""",
+                    (
+                        lease_until, now_text, self.workspace_id, idempotency_key, run_id,
+                        lease_owner, attempt, now_text,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    connection.rollback()
+                    return False
+                connection.execute(
+                    """INSERT INTO workflow_node_events(
+                           workspace_id,run_id,attempt,sequence,node_id,node_type,status,
+                           reason_code,output_size_bytes,output_sha256,recorded_at
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        self.workspace_id, run_id, attempt, sequence, node_id, node_type,
+                        status, reason_code, output_size_bytes, output_sha256, now_text,
+                    ),
+                )
+                connection.commit()
+                return True
+            except Exception:
+                connection.rollback()
+                raise
+
+    def checkpoint_published_run_node_events(
+        self,
+        *,
+        idempotency_key: str,
+        lease_owner: str,
+        events: list[dict[str, object]],
+        lease_seconds: int = 3600,
+    ) -> bool:
+        if not events:
+            return True
+        for value, label in ((idempotency_key, "idempotency_key"), (lease_owner, "lease_owner")):
+            if not isinstance(value, str) or not _SAFE_RUN_ID.fullmatch(value):
+                raise ValueError(f"{label} must be a short stable identifier.")
+        if not 1 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 1 and 3600.")
+        validated: list[tuple[object, ...]] = []
+        latest_time: datetime | None = None
+        for event in events:
+            occurred_at = _validate_workflow_node_event(**event)
+            if event.get("run_id") is None or event.get("attempt") is None:
+                raise ValueError("Node event run_id and attempt are required.")
+            if latest_time is None or occurred_at > latest_time:
+                latest_time = occurred_at
+            validated.append((
+                self.workspace_id, event["run_id"], event["attempt"], event["sequence"],
+                event["node_id"], event["node_type"], event["status"],
+                event["reason_code"], event["output_size_bytes"], event["output_sha256"],
+                occurred_at.isoformat(),
+            ))
+        assert latest_time is not None
+        now_text = latest_time.isoformat()
+        lease_until = (latest_time + timedelta(seconds=lease_seconds)).isoformat()
+        with closing(self._connect()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """UPDATE published_run_claims SET lease_until=?,updated_at=?
+                       WHERE workspace_id=? AND idempotency_key=? AND run_id=? AND lease_owner=?
+                         AND attempt=? AND state='running' AND lease_until>?""",
+                    (lease_until, now_text, self.workspace_id, idempotency_key, events[0]["run_id"],
+                     lease_owner, events[0]["attempt"], now_text),
+                )
+                if cursor.rowcount != 1 or any(
+                    event["run_id"] != events[0]["run_id"]
+                    or event["attempt"] != events[0]["attempt"] for event in events
+                ):
+                    connection.rollback()
+                    return False
+                connection.executemany(
+                    """INSERT INTO workflow_node_events(
+                           workspace_id,run_id,attempt,sequence,node_id,node_type,status,
+                           reason_code,output_size_bytes,output_sha256,recorded_at
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    validated,
+                )
+                connection.commit()
+                return True
+            except Exception:
+                connection.rollback()
+                raise
+
+    def list_workflow_node_events(self, run_id: str) -> list[dict[str, object]]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """SELECT run_id,attempt,sequence,node_id,node_type,status,reason_code,
+                          output_size_bytes,output_sha256,recorded_at
+                   FROM workflow_node_events WHERE workspace_id=? AND run_id=?
+                   ORDER BY attempt,sequence""",
+                (self.workspace_id, run_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def save_case(self, case: CaseRecord) -> None:
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(
+                connection, self.workspace_id, case.id, "?"
+            )
+            current = connection.execute(
+                "SELECT payload FROM cases WHERE workspace_id=? AND id=?",
+                (self.workspace_id, case.id),
+            ).fetchone()
+            if current is not None:
+                try:
+                    persisted = CaseRecord.model_validate_json(current["payload"])
+                except ValidationError:
+                    persisted = None
+                if persisted is not None:
+                    retained_triage_tags = {
+                        tag for tag in persisted.tags if tag.startswith("studio-triage-")
+                    }
+                    case = case.model_copy(
+                        update={"tags": sorted(set(case.tags) | retained_triage_tags)}
+                    )
             connection.execute(
                 "INSERT INTO cases(workspace_id,id,payload,source_created_at,source_updated_at,closed_at) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id,id) DO UPDATE SET "
@@ -1690,6 +2794,59 @@ class LocalStore:
                 ),
             )
             connection.commit()
+
+    def update_jira_triage_tag(
+        self,
+        case_id: str,
+        tag: str,
+        enabled: bool,
+        *,
+        fallback_case: CaseRecord | None = None,
+    ) -> CaseRecord | None:
+        if not _SAFE_CASE_ID.fullmatch(case_id):
+            raise ValueError("case_id must be a short stable identifier.")
+        if not re.fullmatch(r"studio-triage-[a-z0-9-]{1,60}", tag):
+            raise ValueError("Jira triage tags must use the approved prefix and format.")
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be a boolean.")
+        if fallback_case is not None and fallback_case.id != case_id:
+            raise ValueError("fallback_case must match case_id.")
+
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(connection, self.workspace_id, case_id, "?")
+            row = connection.execute(
+                "SELECT payload FROM cases WHERE workspace_id=? AND id=?",
+                (self.workspace_id, case_id),
+            ).fetchone()
+            if row is not None:
+                case = CaseRecord.model_validate_json(row["payload"])
+            else:
+                case = fallback_case
+            if case is None:
+                connection.commit()
+                return None
+
+            tags = set(case.tags)
+            if enabled:
+                tags.add(tag)
+            else:
+                tags.discard(tag)
+            updated = case.model_copy(update={"tags": sorted(tags)})
+            connection.execute(
+                "INSERT INTO cases(workspace_id,id,payload,source_created_at,source_updated_at,closed_at) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(workspace_id,id) DO UPDATE SET payload=excluded.payload",
+                (
+                    self.workspace_id,
+                    case_id,
+                    updated.model_dump_json(),
+                    updated.source_created_at.isoformat() if updated.source_created_at else None,
+                    updated.source_updated_at.isoformat() if updated.source_updated_at else None,
+                    updated.closed_at.isoformat() if updated.closed_at else None,
+                ),
+            )
+            connection.commit()
+            return updated
 
     @staticmethod
     def _retention_policy_view(row: sqlite3.Row | None) -> dict[str, object]:
@@ -1819,7 +2976,7 @@ class LocalStore:
             cases = [
                 dict(row)
                 for row in connection.execute(
-                    "SELECT id, closed_at FROM cases WHERE workspace_id=?",
+                    "SELECT id, json_extract(payload,'$.status') AS status, closed_at FROM cases WHERE workspace_id=?",
                     (self.workspace_id,),
                 ).fetchall()
             ]
@@ -1860,16 +3017,36 @@ class LocalStore:
                     (self.workspace_id,),
                 ).fetchall()
             }
+            pseudonymous_refs = {
+                reference
+                for reference in audited_case_ids
+                if reference.startswith("case:v1:")
+            }
+            audit_hash_key = _runner_audit_hash_key()
+            expected_refs = {
+                runner_case_reference(audit_hash_key, self.workspace_id, str(case["id"]))
+                for case in cases
+                if case.get("id")
+            } if audit_hash_key is not None else set()
+            audit_key_unavailable = bool(
+                pseudonymous_refs
+                and (
+                    audit_hash_key is None
+                    or not pseudonymous_refs.issubset(expected_refs)
+                )
+            )
             connection.commit()
-        return _retention_preview_from_metadata(
+        classification = _retention_preview_from_metadata(
             cases=cases,
             runs=runs,
             protected_run_ids=protected_run_ids,
             active_case_ids=active_case_ids,
             audited_case_ids=audited_case_ids,
+            pseudonymous_audit_refs_without_key=audit_key_unavailable,
             retention_days=retention_days,
             now=now,
         )
+        return classification.preview
 
     def claim_auto_triage(
         self,
@@ -2115,6 +3292,7 @@ class LocalStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(connection, self.workspace_id, run.case_id, "?")
             current_metadata = connection.execute(
                 "SELECT terminal_at FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run.id),
@@ -2240,6 +3418,97 @@ class LocalStore:
         finally:
             connection.close()
 
+    def claim_manual_itsm_sync(
+        self,
+        *,
+        provider_id: str,
+        lease_owner: str,
+        now: datetime,
+        lease_seconds: int = 120,
+    ) -> dict[str, object]:
+        task_id = _manual_itsm_sync_task_id(provider_id)
+        if not _SAFE_RUN_ID.fullmatch(lease_owner):
+            raise ValueError("lease_owner must be a short stable identifier.")
+        if not 1 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 1 and 3600.")
+        now_utc = now.astimezone(UTC)
+        now_value = now_utc.isoformat()
+        lease_until = (now_utc + timedelta(seconds=lease_seconds)).isoformat()
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT lease_until FROM monitor_cycle_claims "
+                "WHERE workspace_id=? AND id=?",
+                (self.workspace_id, task_id),
+            ).fetchone()
+            if row is not None and row["lease_until"] is not None and row["lease_until"] > now_value:
+                connection.commit()
+                return {"state": "busy", "lease_until": row["lease_until"]}
+            if row is None:
+                connection.execute(
+                    "INSERT INTO monitor_cycle_claims(workspace_id,id,lease_owner,lease_until,next_poll_at) "
+                    "VALUES (?,?,?,?,NULL)",
+                    (self.workspace_id, task_id, lease_owner, lease_until),
+                )
+            else:
+                connection.execute(
+                    "UPDATE monitor_cycle_claims SET lease_owner=?, lease_until=? "
+                    "WHERE workspace_id=? AND id=?",
+                    (lease_owner, lease_until, self.workspace_id, task_id),
+                )
+            connection.commit()
+            return {"state": "acquired", "lease_owner": lease_owner, "lease_until": lease_until}
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def renew_manual_itsm_sync(
+        self,
+        *,
+        provider_id: str,
+        lease_owner: str,
+        now: datetime,
+        lease_seconds: int = 120,
+    ) -> bool:
+        task_id = _manual_itsm_sync_task_id(provider_id)
+        if not _SAFE_RUN_ID.fullmatch(lease_owner):
+            raise ValueError("lease_owner must be a short stable identifier.")
+        if not 1 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 1 and 3600.")
+        now_utc = now.astimezone(UTC)
+        with closing(self._connect()) as connection:
+            cursor = connection.execute(
+                "UPDATE monitor_cycle_claims SET lease_until=? WHERE workspace_id=? "
+                "AND id=? AND lease_owner=? AND lease_until>?",
+                (
+                    (now_utc + timedelta(seconds=lease_seconds)).isoformat(),
+                    self.workspace_id,
+                    task_id,
+                    lease_owner,
+                    now_utc.isoformat(),
+                ),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def release_manual_itsm_sync(
+        self, *, provider_id: str, lease_owner: str
+    ) -> bool:
+        task_id = _manual_itsm_sync_task_id(provider_id)
+        if not _SAFE_RUN_ID.fullmatch(lease_owner):
+            raise ValueError("lease_owner must be a short stable identifier.")
+        with closing(self._connect()) as connection:
+            cursor = connection.execute(
+                "UPDATE monitor_cycle_claims SET lease_owner=NULL, lease_until=NULL "
+                "WHERE workspace_id=? AND id=? AND lease_owner=?",
+                (self.workspace_id, task_id, lease_owner),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
     @staticmethod
     def _validate_event_input(
         case_id: str, event_type: str, metadata: dict[str, object] | None
@@ -2277,22 +3546,30 @@ class LocalStore:
     ) -> RunAuditEvent:
         event_id = uuid4().hex
         occurred_at = datetime.now(UTC).isoformat()
+        audit_hash_key = _runner_audit_hash_key()
+        stored_case_id = (
+            runner_case_reference(audit_hash_key, workspace_id, case_id)
+            if audit_hash_key is not None
+            else case_id
+        )
+        case_ref_version = 1 if audit_hash_key is not None else 0
         sequence = int(connection.execute(
             "SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE workspace_id=?",
             (workspace_id,),
         ).fetchone()[0])
         connection.execute(
             """INSERT INTO run_events(
-                workspace_id, sequence, event_id, run_id, case_id, event_type, occurred_at,
+                workspace_id, sequence, event_id, run_id, case_id, case_ref_version, event_type, occurred_at,
                 from_status, to_status, decision_version, score, outcome,
                 model_calls_delta, actor_id, actor_role
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 workspace_id,
                 sequence,
                 event_id,
                 run_id,
-                case_id,
+                stored_case_id,
+                case_ref_version,
                 event_type,
                 occurred_at,
                 metadata.from_status,
@@ -2530,6 +3807,478 @@ class LocalStore:
             )
             connection.commit()
 
+    def append_configuration_audit_event(
+        self,
+        changed_scopes: list[str],
+        actor_metadata: dict[str, object] | None = None,
+        occurred_at: datetime | None = None,
+        retention_hours: int | None = None,
+    ) -> dict[str, object]:
+        if not isinstance(changed_scopes, list):
+            raise TypeError("Configuration audit scopes must be a list.")
+        metadata = actor_metadata or {}
+        if not isinstance(metadata, dict) or set(metadata) - {"actor_id", "actor_role"}:
+            raise ValueError("Configuration audit metadata contains unsupported fields.")
+        current = occurred_at or datetime.now(UTC)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("Configuration audit time must include a timezone.")
+        event = ConfigurationAuditEvent(
+            event_id=uuid4().hex,
+            occurred_at=current.astimezone(UTC).isoformat(),
+            changed_scopes=sorted(set(changed_scopes)),
+            **metadata,
+        )
+        with closing(self._connect()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                if retention_hours is not None:
+                    self._apply_private_run_checkpoint_retention(
+                        connection, self.workspace_id, retention_hours, current
+                    )
+                connection.execute(
+                    "INSERT INTO configuration_audit_events(workspace_id,event_id,occurred_at,changed_scopes,actor_id,actor_role) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (
+                        self.workspace_id,
+                        event.event_id,
+                        event.occurred_at,
+                        json.dumps(event.changed_scopes, separators=(",", ":")),
+                        event.actor_id,
+                        event.actor_role,
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return event.model_dump(mode="json", exclude_none=True)
+
+    def list_configuration_audit_events(self, limit: int = 20) -> list[dict[str, object]]:
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+            raise ValueError("Configuration audit event limit must be from 1 to 100.")
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT event_id,occurred_at,changed_scopes,actor_id,actor_role "
+                "FROM configuration_audit_events WHERE workspace_id=? "
+                "ORDER BY occurred_at DESC,event_id DESC LIMIT ?",
+                (self.workspace_id, limit),
+            ).fetchall()
+        events: list[dict[str, object]] = []
+        for row in rows:
+            event = ConfigurationAuditEvent(
+                event_id=str(row["event_id"]),
+                occurred_at=str(row["occurred_at"]),
+                changed_scopes=json.loads(row["changed_scopes"]),
+                actor_id=row["actor_id"],
+                actor_role=row["actor_role"],
+            )
+            events.append(event.model_dump(mode="json", exclude_none=True))
+        return events
+
+    def _review_device_audit(
+        self, connection: sqlite3.Connection, *, scope: str, actor_id: str,
+        actor_role: str, occurred_at: datetime,
+    ) -> None:
+        event = ConfigurationAuditEvent(
+            event_id=uuid4().hex,
+            occurred_at=occurred_at.astimezone(UTC).isoformat(),
+            changed_scopes=[scope],
+            actor_id=actor_id,
+            actor_role=actor_role,
+        )
+        connection.execute(
+            """INSERT INTO configuration_audit_events
+               (workspace_id,event_id,occurred_at,changed_scopes,actor_id,actor_role)
+               VALUES (?,?,?,?,?,?)""",
+            (
+                self.workspace_id,
+                event.event_id,
+                event.occurred_at,
+                json.dumps(event.changed_scopes, separators=(",", ":")),
+                event.actor_id,
+                event.actor_role,
+            ),
+        )
+
+    def _require_review_runner(
+        self, connection: sqlite3.Connection, runner_id: str
+    ) -> None:
+        row = connection.execute(
+            "SELECT runner_id FROM runner_identity WHERE workspace_id=?",
+            (self.workspace_id,),
+        ).fetchone()
+        if row is None or row["runner_id"] != runner_id:
+            raise ValueError("The review device runner binding does not match this runner.")
+
+    @staticmethod
+    def _review_device_fields(
+        *, runner_id: str, member_id: str, device_id: str, request_id: str,
+        ecdh_public_key: str, signing_public_key: str, created_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[str, ...]:
+        if not _SAFE_CONTROL_PLANE_ID.fullmatch(runner_id):
+            raise ValueError("The review device runner binding is invalid.")
+        if not re.fullmatch(r"[a-f0-9]{64}", member_id):
+            raise ValueError("The review device member reference is invalid.")
+        if not re.fullmatch(r"[a-f0-9-]{32,36}", device_id):
+            raise ValueError("The review device identifier is invalid.")
+        if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+            raise ValueError("The review device request identifier is invalid.")
+        for public_key in (ecdh_public_key, signing_public_key):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{87}", public_key):
+                raise ValueError("The review device public key is malformed.")
+        if (
+            created_at.tzinfo is None
+            or created_at.utcoffset() is None
+            or expires_at.tzinfo is None
+            or expires_at.utcoffset() is None
+        ):
+            raise ValueError("The review device timestamps must include a timezone.")
+        created = created_at.astimezone(UTC)
+        expires = expires_at.astimezone(UTC)
+        if expires <= created or (expires - created).total_seconds() > 86_400:
+            raise ValueError("The review device enrollment window is invalid.")
+        return (
+            runner_id,
+            member_id,
+            device_id,
+            request_id,
+            ecdh_public_key,
+            signing_public_key,
+            created.isoformat(),
+            expires.isoformat(),
+        )
+
+    def create_review_device_bootstrap_token(
+        self, *, runner_id: str, token: str, created_at: datetime, expires_at: datetime
+    ) -> None:
+        if (
+            not _SAFE_CONTROL_PLANE_ID.fullmatch(runner_id)
+            or not isinstance(token, str)
+            or len(token) < 32
+            or created_at.tzinfo is None
+            or created_at.utcoffset() is None
+            or expires_at.tzinfo is None
+            or expires_at.utcoffset() is None
+            or expires_at <= created_at
+            or (expires_at - created_at).total_seconds() > 900
+        ):
+            raise ValueError("The review device bootstrap token settings are invalid.")
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_review_runner(connection, runner_id)
+            active = connection.execute(
+                "SELECT 1 FROM review_devices WHERE workspace_id=? AND runner_id=? AND status='approved' LIMIT 1",
+                (self.workspace_id, runner_id),
+            ).fetchone()
+            if active is not None:
+                raise ValueError("A review device is already trusted for this runner.")
+            connection.execute(
+                "DELETE FROM review_device_bootstrap_tokens WHERE workspace_id=? AND runner_id=?",
+                (self.workspace_id, runner_id),
+            )
+            connection.execute(
+                """INSERT INTO review_device_bootstrap_tokens
+                   (workspace_id,runner_id,token_hash,created_at,expires_at,consumed_at)
+                   VALUES (?,?,?,?,?,NULL)""",
+                (
+                    self.workspace_id,
+                    runner_id,
+                    token_hash,
+                    created_at.astimezone(UTC).isoformat(),
+                    expires_at.astimezone(UTC).isoformat(),
+                ),
+            )
+            connection.commit()
+
+    def bootstrap_review_device(
+        self, *, runner_id: str, token: str, member_id: str, device_id: str,
+        request_id: str, ecdh_public_key: str, signing_public_key: str,
+        created_at: datetime, expires_at: datetime, actor_role: str,
+    ) -> dict[str, object]:
+        if actor_role != "Owner":
+            raise ValueError("Only the workspace Owner can bootstrap a review device.")
+        fields = self._review_device_fields(
+            runner_id=runner_id, member_id=member_id, device_id=device_id,
+            request_id=request_id, ecdh_public_key=ecdh_public_key,
+            signing_public_key=signing_public_key, created_at=created_at,
+            expires_at=expires_at,
+        )
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        current = created_at.astimezone(UTC)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_review_runner(connection, runner_id)
+            bootstrap = connection.execute(
+                """SELECT expires_at,consumed_at FROM review_device_bootstrap_tokens
+                   WHERE workspace_id=? AND runner_id=? AND token_hash=?""",
+                (self.workspace_id, runner_id, token_hash),
+            ).fetchone()
+            if (
+                bootstrap is None
+                or bootstrap["consumed_at"] is not None
+                or datetime.fromisoformat(str(bootstrap["expires_at"])) <= current
+            ):
+                raise ValueError("The review device bootstrap token is invalid or expired.")
+            existing = connection.execute(
+                "SELECT 1 FROM review_devices WHERE workspace_id=? AND runner_id=? AND status='approved' LIMIT 1",
+                (self.workspace_id, runner_id),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError("A review device is already trusted for this runner.")
+            connection.execute(
+                """INSERT INTO review_devices
+                   (workspace_id,runner_id,device_id,member_id,ecdh_public_key,signing_public_key,
+                    status,request_id,expires_at,created_at,approved_by_device_id,approved_at,revoked_at)
+                   VALUES (?,?,?,?,?,?,'approved',?,?,?,NULL,?,NULL)""",
+                (
+                    self.workspace_id,
+                    fields[0], fields[2], fields[1], fields[4], fields[5],
+                    fields[3], fields[7], fields[6], current.isoformat(),
+                ),
+            )
+            connection.execute(
+                "UPDATE review_device_bootstrap_tokens SET consumed_at=? WHERE workspace_id=? AND runner_id=? AND token_hash=? AND consumed_at IS NULL",
+                (current.isoformat(), self.workspace_id, runner_id, token_hash),
+            )
+            self._review_device_audit(
+                connection, scope="review.device.bootstrapped", actor_id=member_id,
+                actor_role=actor_role, occurred_at=current,
+            )
+            row = connection.execute(
+                "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? AND device_id=?",
+                (self.workspace_id, runner_id, device_id),
+            ).fetchone()
+            connection.commit()
+        return dict(row)
+
+    def enroll_review_device(
+        self, *, runner_id: str, member_id: str, device_id: str, request_id: str,
+        ecdh_public_key: str, signing_public_key: str,
+        created_at: datetime, expires_at: datetime, actor_role: str,
+    ) -> dict[str, object]:
+        if actor_role not in {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}:
+            raise ValueError("The review device actor role is invalid.")
+        fields = self._review_device_fields(
+            runner_id=runner_id, member_id=member_id, device_id=device_id,
+            request_id=request_id, ecdh_public_key=ecdh_public_key,
+            signing_public_key=signing_public_key, created_at=created_at,
+            expires_at=expires_at,
+        )
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_review_runner(connection, runner_id)
+            connection.execute(
+                """INSERT INTO review_devices
+                   (workspace_id,runner_id,device_id,member_id,ecdh_public_key,signing_public_key,
+                    status,request_id,expires_at,created_at)
+                   VALUES (?,?,?,?,?,?,'pending',?,?,?)""",
+                (
+                    self.workspace_id,
+                    fields[0], fields[2], fields[1], fields[4], fields[5],
+                    fields[3], fields[7], fields[6],
+                ),
+            )
+            self._review_device_audit(
+                connection, scope="review.device.enrollment_requested", actor_id=member_id,
+                actor_role=actor_role, occurred_at=created_at,
+            )
+            row = connection.execute(
+                "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? AND device_id=?",
+                (self.workspace_id, runner_id, device_id),
+            ).fetchone()
+            connection.commit()
+        return dict(row)
+
+    def get_review_device(
+        self, *, runner_id: str, device_id: str
+    ) -> dict[str, object] | None:
+        with closing(self._connect()) as connection:
+            self._require_review_runner(connection, runner_id)
+            row = connection.execute(
+                "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? AND device_id=?",
+                (self.workspace_id, runner_id, device_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_review_devices(
+        self, *, runner_id: str, member_id: str | None = None
+    ) -> list[dict[str, object]]:
+        with closing(self._connect()) as connection:
+            self._require_review_runner(connection, runner_id)
+            if member_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? ORDER BY created_at,device_id",
+                    (self.workspace_id, runner_id),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? AND member_id=? ORDER BY created_at,device_id",
+                    (self.workspace_id, runner_id, member_id),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def approve_review_device(
+        self, *, runner_id: str, device_id: str, request_id: str,
+        approver_device_id: str, approver_member_id: str, approver_role: str, now: datetime,
+    ) -> dict[str, object]:
+        if approver_role not in {"Owner", "Admin"}:
+            raise PermissionError("Only a workspace Owner or Admin can approve review devices.")
+        current = now.astimezone(UTC)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_review_runner(connection, runner_id)
+            approver = connection.execute(
+                """SELECT 1 FROM review_devices WHERE workspace_id=? AND runner_id=?
+                   AND device_id=? AND member_id=? AND status='approved'""",
+                (self.workspace_id, runner_id, approver_device_id, approver_member_id),
+            ).fetchone()
+            if approver is None:
+                raise ValueError("The approving device is not trusted for the current Owner/Admin.")
+            updated = connection.execute(
+                """UPDATE review_devices SET status='approved',approved_by_device_id=?,approved_at=?
+                   WHERE workspace_id=? AND runner_id=? AND device_id=? AND request_id=?
+                     AND status='pending' AND expires_at>?""",
+                (
+                    approver_device_id,
+                    current.isoformat(),
+                    self.workspace_id,
+                    runner_id,
+                    device_id,
+                    request_id,
+                    current.isoformat(),
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("The review device request is stale or no longer pending.")
+            self._review_device_audit(
+                connection, scope="review.device.approved", actor_id=approver_member_id,
+                actor_role=approver_role, occurred_at=current,
+            )
+            row = connection.execute(
+                "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? AND device_id=?",
+                (self.workspace_id, runner_id, device_id),
+            ).fetchone()
+            connection.commit()
+        return dict(row)
+
+    def revoke_review_device(
+        self, *, runner_id: str, device_id: str, actor_member_id: str,
+        actor_role: str, now: datetime,
+    ) -> dict[str, object]:
+        if actor_role not in {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}:
+            raise ValueError("The review device actor role is invalid.")
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("The review device revocation time must include a timezone.")
+        current = now.astimezone(UTC)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_review_runner(connection, runner_id)
+            target = connection.execute(
+                "SELECT member_id,status FROM review_devices WHERE workspace_id=? AND runner_id=? AND device_id=?",
+                (self.workspace_id, runner_id, device_id),
+            ).fetchone()
+            if target is None:
+                raise ValueError("The review device was not found.")
+            if actor_role not in {"Owner", "Admin"} and target["member_id"] != actor_member_id:
+                raise PermissionError("The current role cannot revoke this review device.")
+            if target["status"] != "revoked":
+                connection.execute(
+                    """UPDATE review_devices SET status='revoked',revoked_at=?
+                       WHERE workspace_id=? AND runner_id=? AND device_id=?""",
+                    (current.isoformat(), self.workspace_id, runner_id, device_id),
+                )
+                self._review_device_audit(
+                    connection, scope="review.device.revoked", actor_id=actor_member_id,
+                    actor_role=actor_role, occurred_at=current,
+                )
+            row = connection.execute(
+                "SELECT * FROM review_devices WHERE workspace_id=? AND runner_id=? AND device_id=?",
+                (self.workspace_id, runner_id, device_id),
+            ).fetchone()
+            connection.commit()
+        return dict(row)
+
+    def claim_review_envelope_request(
+        self, *, runner_id: str, member_id: str, device_id: str, run_id: str, request_id: str,
+        approval_version: int, source_snapshot_hash: str, expires_at: datetime, now: datetime,
+    ) -> bool:
+        if (
+            not re.fullmatch(r"[a-f0-9]{32}", runner_id)
+            or not re.fullmatch(r"[a-f0-9-]{36}", device_id)
+            or not run_id or len(run_id) > 128
+            or not re.fullmatch(r"[a-f0-9]{32}", request_id)
+            or approval_version < 1
+            or not re.fullmatch(r"[a-f0-9]{64}", source_snapshot_hash)
+            or expires_at.tzinfo is None or expires_at.utcoffset() is None
+            or now.tzinfo is None or now.utcoffset() is None
+            or expires_at <= now
+            or (expires_at - now).total_seconds() > 120
+        ):
+            raise ValueError("The private review request binding is invalid.")
+        current = now.astimezone(UTC)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_review_runner(connection, runner_id)
+            run_row = connection.execute(
+                "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
+                (self.workspace_id, run_id),
+            ).fetchone()
+            run = WorkflowResult.model_validate(json.loads(run_row["payload"])) if run_row else None
+            if (
+                run is None or run.status not in {"awaiting_human", "approved", "edited"}
+                or run.approval_version != approval_version
+                or run.source_snapshot_hash != source_snapshot_hash
+            ):
+                raise ValueError("The review approval or source snapshot changed.")
+            trusted = connection.execute(
+                """SELECT 1 FROM review_devices WHERE workspace_id=? AND runner_id=?
+                   AND device_id=? AND member_id=? AND status='approved' AND expires_at>?""",
+                (self.workspace_id, runner_id, device_id, member_id, current.isoformat()),
+            ).fetchone()
+            if trusted is None:
+                raise PermissionError("The review device is not trusted for this member.")
+            connection.execute(
+                "DELETE FROM review_envelope_requests WHERE workspace_id=? AND expires_at<=?",
+                (self.workspace_id, current.isoformat()),
+            )
+            prior_request = connection.execute(
+                """SELECT 1 FROM review_envelope_requests
+                   WHERE workspace_id=? AND runner_id=? AND device_id=? AND request_id=?""",
+                (self.workspace_id, runner_id, device_id, request_id),
+            ).fetchone()
+            if prior_request is not None:
+                connection.rollback()
+                return False
+            window_start = (current - timedelta(minutes=1)).isoformat()
+            rate = connection.execute(
+                """SELECT COUNT(*) AS request_count, MIN(created_at) AS oldest_created_at
+                   FROM review_envelope_requests
+                   WHERE workspace_id=? AND runner_id=? AND device_id=? AND created_at>=?""",
+                (self.workspace_id, runner_id, device_id, window_start),
+            ).fetchone()
+            if int(rate["request_count"]) >= MAX_REVIEW_ENVELOPE_REQUESTS_PER_MINUTE:
+                connection.rollback()
+                raise ReviewEnvelopeRateLimitExceeded(
+                    review_envelope_retry_after(str(rate["oldest_created_at"]), current)
+                )
+            try:
+                connection.execute(
+                    """INSERT INTO review_envelope_requests
+                       (workspace_id,runner_id,device_id,run_id,request_id,created_at,expires_at)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (
+                        self.workspace_id, runner_id, device_id, run_id, request_id,
+                        current.isoformat(), expires_at.astimezone(UTC).isoformat(),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                connection.rollback()
+                return False
+            connection.commit()
+        return True
+
     def save_model_draft_validation(self, fingerprint: str, checked_at: datetime) -> None:
         if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
             raise ValueError("Model validation proof is invalid.")
@@ -2701,6 +4450,62 @@ class LocalStore:
             )
             connection.commit()
 
+    def save_monitor_status(self, status: dict[str, object]) -> None:
+        """Atomically replace only the health projection in a shared checkpoint."""
+        encoded_status = json.dumps(status, separators=(",", ":"), sort_keys=True)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT payload FROM monitor_state WHERE workspace_id=? AND id='jira'",
+                (self.workspace_id,),
+            ).fetchone()
+            checkpoint: dict[str, object] = {}
+            if row is not None:
+                try:
+                    value = json.loads(row[0])
+                except (TypeError, ValueError):
+                    value = None
+                if isinstance(value, dict):
+                    checkpoint = value
+            checkpoint["monitor_status"] = json.loads(encoded_status)
+            encoded_checkpoint = json.dumps(
+                checkpoint, separators=(",", ":"), sort_keys=True
+            )
+            connection.execute(
+                "INSERT INTO monitor_state(workspace_id,id,payload) VALUES (?, 'jira', ?) "
+                "ON CONFLICT(workspace_id,id) DO UPDATE SET payload=excluded.payload",
+                (self.workspace_id, encoded_checkpoint),
+            )
+            connection.commit()
+
+    def load_runner_status(self, status_id: str) -> dict[str, object]:
+        if status_id not in {"heartbeat"}:
+            raise ValueError("Unsupported runner status ID.")
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT payload FROM monitor_state WHERE workspace_id=? AND id=?",
+                (self.workspace_id, f"runner-{status_id}"),
+            ).fetchone()
+        if row is None:
+            return {}
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def save_runner_status(self, status_id: str, status: dict[str, object]) -> None:
+        if status_id not in {"heartbeat"}:
+            raise ValueError("Unsupported runner status ID.")
+        payload = json.dumps(status, separators=(",", ":"), sort_keys=True)
+        with closing(self._connect()) as connection:
+            connection.execute(
+                "INSERT INTO monitor_state(workspace_id,id,payload) VALUES (?,?,?) "
+                "ON CONFLICT(workspace_id,id) DO UPDATE SET payload=excluded.payload",
+                (self.workspace_id, f"runner-{status_id}", payload),
+            )
+            connection.commit()
+
 
 _SQLITE_RUNTIME_TABLES_NOT_IMPORTED_TO_POSTGRES = (
     "cases",
@@ -2709,6 +4514,7 @@ _SQLITE_RUNTIME_TABLES_NOT_IMPORTED_TO_POSTGRES = (
     "published_run_claims",
     "model_review_claims",
     "workflow_execution_steps",
+    "workflow_node_events",
     "private_run_checkpoints",
     "run_events",
     "run_event_outbox",
@@ -2718,6 +4524,11 @@ _SQLITE_RUNTIME_TABLES_NOT_IMPORTED_TO_POSTGRES = (
     "workspace_model_usage",
     "content_retention_policies",
     "content_retention_policy_events",
+    "content_purge_tombstones",
+    "configuration_audit_events",
+    "review_devices",
+    "review_device_bootstrap_tokens",
+    "review_envelope_requests",
     "ticket_reply_claims",
     "auto_triage_claims",
     "monitor_cycle_claims",

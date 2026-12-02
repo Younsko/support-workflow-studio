@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
-
-const source = readFileSync(new URL('../src/sectionNavigation.ts', import.meta.url), 'utf8')
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', compiled)(module, module.exports)
-const { appSectionFromHash, appSectionHash } = module.exports
+import { appSectionFromHash, appSectionHash } from '../src/sectionNavigation.ts'
 
 test('supported sections round-trip through their URL hashes', () => {
   for (const section of ['workflow', 'inbox', 'signals']) {

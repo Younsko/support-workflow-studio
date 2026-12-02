@@ -219,6 +219,8 @@ def test_runner_auth_rejects_ambiguous_or_malformed_urls(
     [
         ("POST", "/api/auth/runner-handoff/redeem", None),
         ("GET", "/api/cases", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
+        ("GET", "/api/cases/page", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
+        ("GET", "/api/cases/CASE-123", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
         ("GET", "/api/setup", {"Owner", "Admin"}),
         ("GET", "/api/setup/readiness", {"Owner", "Admin"}),
         ("GET", "/api/retention/preview", {"Owner", "Admin"}),
@@ -226,6 +228,12 @@ def test_runner_auth_rejects_ambiguous_or_malformed_urls(
         ("GET", "/api/retention/policy/events", {"Owner", "Admin"}),
         ("PUT", "/api/retention/policy", {"Owner", "Admin"}),
         ("GET", "/api/health", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
+        ("GET", "/api/review/devices", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
+        ("POST", "/api/review/devices", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
+        ("POST", "/api/review/envelopes", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
+        ("POST", "/api/review/devices/bootstrap", {"Owner"}),
+        ("POST", "/api/review/devices/10000000-0000-4000-8000-000000000001/approve", {"Owner", "Admin"}),
+        ("POST", "/api/review/devices/10000000-0000-4000-8000-000000000001/revoke", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
         ("PUT", "/api/setup", {"Owner", "Admin"}),
         ("POST", "/api/v1/workflows", {"Owner", "Admin", "Builder"}),
         ("POST", "/api/itsm/sync", {"Owner", "Admin", "Builder", "Operator"}),
@@ -251,7 +259,15 @@ def test_runner_routes_use_deny_by_default_role_policies(
         ("GET", "/api/auth/config", None),
         ("POST", "/api/auth/runner-handoff/redeem", None),
         ("GET", "/api/health", "read_support_data"),
+        ("GET", "/api/review/devices", "read_support_data"),
+        ("POST", "/api/review/devices", "read_support_data"),
+        ("POST", "/api/review/envelopes", "read_support_data"),
+        ("POST", "/api/review/devices/bootstrap", "bootstrap_review_device"),
+        ("POST", "/api/review/devices/10000000-0000-4000-8000-000000000001/approve", "approve_review_device"),
+        ("POST", "/api/review/devices/10000000-0000-4000-8000-000000000001/revoke", "read_support_data"),
         ("GET", "/api/cases", "read_support_data"),
+        ("GET", "/api/cases/page", "read_support_data"),
+        ("GET", "/api/cases/CASE-123", "read_support_data"),
         ("POST", "/api/cases", "operate_ticket"),
         ("POST", "/api/itsm/sync", "operate_ticket"),
         ("POST", "/api/workflows", "operate_ticket"),
@@ -271,6 +287,7 @@ def test_runner_routes_use_deny_by_default_role_policies(
         ("POST", "/api/v1/workflows", "edit_workflow"),
         ("POST", "/api/v1/workflows/support-intake/runs", "operate_ticket"),
         ("GET", "/api/workflows/run-1/execution-steps", "read_support_data"),
+        ("GET", "/api/v1/runs/run-1/node-events", "read_support_data"),
         ("OPTIONS", "/api/cases", None),
     ],
 )
@@ -286,7 +303,15 @@ def test_runner_routes_map_to_current_control_plane_actions(
         ("GET", "/api/auth/config", None, None),
         ("POST", "/api/auth/runner-handoff/redeem", None, None),
         ("GET", "/api/cases", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("GET", "/api/cases/page", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("GET", "/api/cases/CASE-123", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/health", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("GET", "/api/review/devices", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("POST", "/api/review/devices", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("POST", "/api/review/envelopes", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("POST", "/api/review/devices/bootstrap", frozenset({"Owner"}), "bootstrap_review_device"),
+        ("POST", "/api/review/devices/10000000-0000-4000-8000-000000000001/approve", _OWNER_ADMIN_EXPECTED_ROLES, "approve_review_device"),
+        ("POST", "/api/review/devices/10000000-0000-4000-8000-000000000001/revoke", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/integrations/status", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/metrics", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/product-signals", _ALL_EXPECTED_ROLES, "read_support_data"),
@@ -303,6 +328,9 @@ def test_runner_routes_map_to_current_control_plane_actions(
         ("GET", "/api/workflows/latest/case-id", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/workflows/run-id/events", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/workflows/run-id/execution-steps", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("GET", "/api/v1/runs/run-id", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("GET", "/api/v1/runs/run-id/events", _ALL_EXPECTED_ROLES, "read_support_data"),
+        ("GET", "/api/v1/runs/run-id/execution-steps", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("POST", "/api/cases", _OPERATOR_EXPECTED_ROLES, "operate_ticket"),
         ("POST", "/api/itsm/sync", _OPERATOR_EXPECTED_ROLES, "operate_ticket"),
         ("POST", "/api/servicenow/sync", _OPERATOR_EXPECTED_ROLES, "operate_ticket"),
@@ -310,6 +338,7 @@ def test_runner_routes_map_to_current_control_plane_actions(
         ("POST", "/api/setup/jira/queues", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
         ("POST", "/api/setup/jira/workspaces", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
         ("POST", "/api/setup/model/check", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
+        ("POST", "/api/setup/model-profile/check", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
         ("POST", "/api/setup/runner-audit/resume", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
         ("POST", "/api/setup/servicenow/check", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
         ("POST", "/api/setup/servicenow/groups", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
@@ -323,6 +352,9 @@ def test_runner_routes_map_to_current_control_plane_actions(
         ("POST", "/api/workflows/run-id/publish-ticket-reply", _APPROVER_EXPECTED_ROLES, "publish_ticket_reply"),
         ("POST", "/api/workflows/run-id/reconcile-ticket-reply", _APPROVER_EXPECTED_ROLES, "publish_ticket_reply"),
         ("POST", "/api/workflows/run-id/simulate-publication", _APPROVER_EXPECTED_ROLES, "publish_ticket_reply"),
+        ("POST", "/api/v1/runs/run-id/decision", _APPROVER_EXPECTED_ROLES, "approve_draft"),
+        ("POST", "/api/v1/runs/run-id/publish", _APPROVER_EXPECTED_ROLES, "publish_ticket_reply"),
+        ("POST", "/api/v1/runs/run-id/reconcile-publication", _APPROVER_EXPECTED_ROLES, "publish_ticket_reply"),
         ("PUT", "/api/setup", _OWNER_ADMIN_EXPECTED_ROLES, "manage_connections"),
         ("PUT", "/api/v1/workflows/workflow-id/draft", _BUILDER_EXPECTED_ROLES, "edit_workflow"),
     ],
@@ -442,8 +474,13 @@ def test_authenticated_runner_routes_reject_missing_tokens_and_enforce_roles(
         assert set(health.json()) == {
             "status", "provider_mode", "provider", "model",
             "credentials_configured", "external_ticket_inference_required",
-            "private_local_mode",
+            "private_local_mode", "max_model_calls_per_run",
+            "max_model_calls_per_day", "workspace_model_usage",
         }
+        assert health.json()["max_model_calls_per_run"] == 24
+        assert health.json()["max_model_calls_per_day"] == 500
+        assert health.json()["workspace_model_usage"]["available"] is True
+        assert health.json()["workspace_model_usage"]["limit"] == 500
         assert client.get("/api/setup", headers=viewer).status_code == 403
         assert client.get(
             "/api/retention/preview?retention_days=90", headers=viewer
@@ -524,6 +561,88 @@ def test_authenticated_runner_routes_reject_missing_tokens_and_enforce_roles(
         assert client.get("/api/health", headers=operator).status_code == 503
 
 
+def test_live_runner_middleware_enforces_the_full_role_matrix_before_handlers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    workspace_id, runner_id = _configure_runner_auth(monkeypatch)
+    monkeypatch.setenv("PRIVATE_LOCAL_MODE", "false")
+    roles = {
+        f"{role.casefold()}-token": role
+        for role in ("Owner", "Admin", "Builder", "Operator", "Approver", "Viewer")
+    }
+    state_store = LocalStore(tmp_path / "role-matrix.sqlite3")
+    monkeypatch.setattr(main, "STATE_STORE", state_store)
+
+    def verify(token: str, **kwargs: object) -> dict[str, object]:
+        assert kwargs["audience"] == runner_id
+        assert kwargs["workspace_id"] == workspace_id
+        return {
+            "workspace_id": workspace_id,
+            "runner_id": runner_id,
+            "role": roles[token],
+            "sub": f"subject-{roles[token].casefold()}",
+            "jti": token,
+        }
+
+    monkeypatch.setattr(runner_auth, "verify_workspace_session", verify)
+
+    async def recheck_current_role(_config, token: str, _action: str) -> str:
+        return roles[token]
+
+    monkeypatch.setattr(main, "_recheck_current_workspace_authorization", recheck_current_role)
+    expected_roles = {
+        "GET /api/cases": _ALL_EXPECTED_ROLES,
+        "GET /api/cases/page": _ALL_EXPECTED_ROLES,
+        "GET /api/runs/page": _ALL_EXPECTED_ROLES,
+        "GET /api/cases/CASE-123": _ALL_EXPECTED_ROLES,
+        "GET /api/setup": _OWNER_ADMIN_EXPECTED_ROLES,
+        "POST /api/setup/confluence/check": _OWNER_ADMIN_EXPECTED_ROLES,
+        "POST /api/v1/workflows": _BUILDER_EXPECTED_ROLES,
+        "POST /api/workflows": _OPERATOR_EXPECTED_ROLES,
+        "POST /api/workflows/missing-run/decision": _APPROVER_EXPECTED_ROLES,
+        "POST /api/workflows/missing-run/publish-ticket-reply": _APPROVER_EXPECTED_ROLES,
+        "POST /api/workflows/missing-run/simulate-publication": _APPROVER_EXPECTED_ROLES,
+    }
+    authorized_statuses = {
+        "GET /api/cases/CASE-123": 404,
+        "POST /api/workflows": 410,
+        "POST /api/workflows/missing-run/publish-ticket-reply": 404,
+        "POST /api/workflows/missing-run/simulate-publication": 404,
+    }
+    bodies = {
+        "POST /api/setup/confluence/check": {},
+        "POST /api/v1/workflows": {},
+        "POST /api/workflows": {"case_id": "SUP-4825"},
+        "POST /api/workflows/missing-run/decision": {},
+    }
+
+    with TestClient(main.app) as client:
+        for token, role in roles.items():
+            headers = {"Authorization": f"Bearer {token}"}
+            for operation, allowed_roles in expected_roles.items():
+                method, path = operation.split(" ", maxsplit=1)
+                response = client.request(
+                    method,
+                    path,
+                    headers=headers,
+                    json=bodies.get(operation),
+                )
+                if role not in allowed_roles:
+                    assert response.status_code == 403, (role, operation, response.text)
+                elif operation in authorized_statuses:
+                    assert response.status_code == authorized_statuses[operation], (
+                        role,
+                        operation,
+                        response.text,
+                    )
+                elif method == "GET":
+                    assert response.status_code == 200, (role, operation, response.text)
+                else:
+                    # Invalid request bodies ensure authorized calls reach FastAPI
+                    # validation without invoking connector, workflow, or publish work.
+                    assert response.status_code == 422, (role, operation, response.text)
+
+
 def test_runner_rechecks_current_role_for_approval_and_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -579,6 +698,193 @@ def test_runner_rechecks_current_role_for_approval_and_publication(
     assert rechecked == [
         ("stale-approver-token", "approve_draft"),
         ("stale-approver-token", "publish_ticket_reply"),
+    ]
+
+
+def test_workflow_minimum_role_is_enforced_through_authenticated_decision_api(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    workspace_id, runner_id = _configure_runner_auth(monkeypatch)
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL", "")
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DB_PATH", str(tmp_path / "minimum-role.sqlite3"))
+    case = CaseRecord(
+        id="SYN-ROLE-API",
+        title="Synthetic approval-role test",
+        requester="Synthetic requester",
+        channel="Synthetic",
+        created_at="2026-12-01T10:00:00Z",
+        priority="P3",
+        category="Access",
+        status="Open",
+        body="Synthetic request used only to test role authorization.",
+        impact="One synthetic user",
+    )
+    run = WorkflowResult(
+        id="c" * 32,
+        case_id=case.id,
+        status="awaiting_human",
+        provider_mode="demo",
+        model_name="Synthetic demo",
+        started_at="2026-12-01T10:00:00Z",
+        elapsed_ms=1,
+        score=9.2,
+        rounds=1,
+        candidate_count=1,
+        category="Access",
+        urgency="normal",
+        confidence=1.0,
+        evidence=[],
+        plan=[],
+        draft="Synthetic response for the approval-role API test.",
+        reviewer_findings=[],
+        stages=[],
+        workflow_id="flow-approval-role",
+        workflow_version=1,
+        workflow_content_hash="a" * 64,
+        approval_required_role="Owner",
+    )
+    store = LocalStore(tmp_path / "minimum-role.sqlite3")
+    store.bind_runner_identity(workspace_id, runner_id)
+    store.save_case(case)
+    store.save_run(run)
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "RUNS", {})
+    token_roles = {"approver-token": "Approver", "admin-token": "Admin", "owner-token": "Owner"}
+    monkeypatch.setattr(
+        runner_auth,
+        "verify_workspace_session",
+        lambda token, **_kwargs: {
+            "workspace_id": workspace_id,
+            "runner_id": runner_id,
+            "role": token_roles[token],
+            "sub": f"synthetic-{token_roles[token].casefold()}",
+            "jti": token,
+        },
+    )
+
+    async def current_role(_config, token: str, _action: str) -> str:
+        return token_roles[token]
+
+    monkeypatch.setattr(main, "_recheck_current_workspace_authorization", current_role)
+
+    with TestClient(main.app) as client:
+        for token in ("approver-token", "admin-token"):
+            denied = client.post(
+                f"/api/workflows/{run.id}/decision",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"decision": "reject", "expected_version": 0},
+            )
+            assert denied.status_code == 403
+            assert store.load_run(run.id).status == "awaiting_human"
+
+        owner_decision = client.post(
+            f"/api/workflows/{run.id}/decision",
+            headers={"Authorization": "Bearer owner-token"},
+            json={"decision": "reject", "expected_version": 0},
+        )
+        assert owner_decision.status_code == 200, owner_decision.text
+        assert owner_decision.json()["status"] == "rejected"
+
+
+def test_publish_rechecks_role_after_claim_and_before_jira_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+
+    workspace_id, runner_id = _configure_runner_auth(monkeypatch)
+    state_store = LocalStore(tmp_path / "publish-recheck.sqlite3")
+    state_store.bind_runner_identity(workspace_id, runner_id)
+    case = CaseRecord(
+        id="DEMO-SEC-81",
+        external_key="DEMO-SEC-81",
+        source="jira-service-management",
+        title="Synthetic VPN issue",
+        requester="Synthetic Requester",
+        channel="Jira Service Management",
+        created_at="2026-11-30T10:00:00Z",
+        priority="P3",
+        category="Connectivity",
+        status="Open",
+        body="Synthetic connectivity issue.",
+        impact="One synthetic user",
+    )
+    latest_details = {
+        "summary": case.title,
+        "description": case.body,
+        "status": case.status,
+    }
+    run = WorkflowResult(
+        id="f" * 32,
+        case_id=case.id,
+        status="approved",
+        provider_mode="demo",
+        model_name="Synthetic demo",
+        started_at="2026-11-30T10:00:00Z",
+        elapsed_ms=1,
+        source_snapshot_hash=main._source_snapshot_hash(latest_details, case),
+        approval_version=1,
+        score=9.4,
+        rounds=1,
+        candidate_count=1,
+        category="Connectivity",
+        urgency="normal",
+        confidence=1.0,
+        evidence=[],
+        plan=["Use the approved synthetic troubleshooting guide."],
+        draft="Synthetic reviewed reply.",
+        reviewer_findings=[],
+        stages=[],
+    )
+    state_store.save_case(case)
+    state_store.save_run(run)
+    monkeypatch.setattr(main, "STATE_STORE", state_store)
+    monkeypatch.setattr(main, "RUNS", {})
+
+    published: list[tuple[str, str]] = []
+
+    class FakeAdapter:
+        async def get_request_details(self, _issue_key: str) -> dict[str, object]:
+            return latest_details
+
+        async def publish_public_reply(self, issue_key: str, body: str) -> dict[str, str]:
+            published.append((issue_key, body))
+            return {"id": "synthetic-comment", "public": "True"}
+
+    monkeypatch.setattr(main, "create_itsm_adapter", lambda *_args, **_kwargs: FakeAdapter())
+    rechecked_roles = iter(["Approver", "Operator"])
+    rechecked_actions: list[str] = []
+
+    async def current_role(_config, _token: str | None, action: str) -> str:
+        rechecked_actions.append(action)
+        current = next(rechecked_roles)
+        allowed = runner_auth.allowed_roles_for_action(action)
+        if allowed is None or current not in allowed:
+            raise HTTPException(status_code=403, detail="Current role is not authorized.")
+        return current
+
+    monkeypatch.setattr(main, "_recheck_current_workspace_authorization", current_role)
+    auth_config = RunnerAuthConfig.from_env()
+    assert auth_config is not None
+
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(
+            main._publish_ticket_reply_locked(
+                run.id,
+                actor_metadata={"actor_id": "e" * 64, "actor_role": "Approver"},
+                runner_auth_config=auth_config,
+                runner_session_token="approver-token",
+            )
+        )
+
+    assert denied.value.status_code == 403
+    assert rechecked_actions == ["publish_ticket_reply", "publish_ticket_reply"]
+    assert published == []
+    saved = state_store.load_run(run.id)
+    assert saved is not None
+    assert saved.ticket_comment_outcome == "failed"
+    assert [event["event_type"] for event in state_store.list_run_events(run.id)] == [
+        "publish.attempted",
+        "publish.failed",
     ]
 
 
@@ -923,6 +1229,9 @@ def test_runner_cookie_session_returns_only_identity_metadata_and_logs_out_exact
         "email": "member@example.test",
         "role": "Builder",
         "expires_at": session.json()["expires_at"],
+        "workspace_id": "a" * 32,
+        "runner_id": "b" * 32,
+        "member_id": RunnerAuthConfig.from_env().actor_id("oidc|member"),
     }
     assert session.headers["cache-control"] == "no-store"
     assert "access_token" not in session.json()

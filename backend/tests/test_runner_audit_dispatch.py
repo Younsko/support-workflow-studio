@@ -5,8 +5,41 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
+from app import runner_audit_dispatch
 from app.runner_audit_dispatch import dispatch_once
 from app.runner_heartbeat import RunnerHeartbeatConfig
+
+
+@pytest.mark.asyncio
+async def test_dispatch_loop_refreshes_shared_settings_before_each_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StopLoop(BaseException):
+        pass
+
+    refreshed: list[bool] = []
+
+    def refresh() -> None:
+        refreshed.append(True)
+
+    async def stop_after_cycle(_delay: float) -> None:
+        raise StopLoop
+
+    monkeypatch.setattr(
+        runner_audit_dispatch.RunnerHeartbeatConfig,
+        "from_env",
+        staticmethod(lambda: None),
+    )
+    monkeypatch.setattr(runner_audit_dispatch.asyncio, "sleep", stop_after_cycle)
+
+    with pytest.raises(StopLoop):
+        await runner_audit_dispatch.dispatch_loop(
+            lambda: None,
+            {"enabled": False},
+            refresh_configuration=refresh,
+        )
+
+    assert refreshed == [True]
 
 
 def _config() -> RunnerHeartbeatConfig:

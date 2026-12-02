@@ -19,6 +19,7 @@ _WORKFLOW_BUILDERS = frozenset({"Owner", "Admin", "Builder"})
 _RUN_OPERATORS = frozenset({"Owner", "Admin", "Builder", "Operator"})
 _APPROVERS = frozenset({"Owner", "Admin", "Approver"})
 _ALL_ROLES = frozenset({"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"})
+_OWNER_ONLY = frozenset({"Owner"})
 _ACTION_ROLES = {
     "read_support_data": _ALL_ROLES,
     "edit_workflow": _WORKFLOW_BUILDERS,
@@ -27,6 +28,8 @@ _ACTION_ROLES = {
     "manage_connections": _OWNER_ADMIN,
     "manage_retention_policy": _OWNER_ADMIN,
     "publish_ticket_reply": _APPROVERS,
+    "bootstrap_review_device": _OWNER_ONLY,
+    "approve_review_device": _OWNER_ADMIN,
 }
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 RUNNER_SESSION_COOKIE = "__Host-sws-runner-session"
@@ -217,16 +220,27 @@ def required_roles(method: str, path: str) -> frozenset[str] | None:
             return _ALL_ROLES
         if normalized_path in {
             "/api/cases",
+            "/api/cases/page",
             "/api/integrations/status",
             "/api/metrics",
             "/api/product-signals",
             "/api/v1/workflows",
+            "/api/runs/page",
+            "/api/review/devices",
+            "/api/review/envelopes",
         }:
+            return _ALL_ROLES
+        if re.fullmatch(r"/api/cases/[^/]+", normalized_path):
             return _ALL_ROLES
         if re.fullmatch(r"/api/workflows/latest/[^/]+", normalized_path):
             return _ALL_ROLES
         if re.fullmatch(
-            r"/api/workflows/[^/]+/(?:events|execution-steps)", normalized_path
+            r"/api/workflows/[^/]+/(?:events|execution-steps|node-events)", normalized_path
+        ):
+            return _ALL_ROLES
+        if re.fullmatch(
+            r"/api/v1/runs/[^/]+(?:/(?:events|execution-steps|node-events))?",
+            normalized_path,
         ):
             return _ALL_ROLES
         if re.fullmatch(r"/api/v1/workflows/[^/]+(?:/audit)?", normalized_path):
@@ -239,12 +253,24 @@ def required_roles(method: str, path: str) -> frozenset[str] | None:
         return _OWNER_ADMIN
     if normalized_path == "/api/retention/policy":
         return _OWNER_ADMIN
-    if normalized_path in {"/api/itsm/sync", "/api/servicenow/sync", "/api/cases"}:
+    if normalized_path == "/api/review/envelopes":
+        return _ALL_ROLES
+    if normalized_path == "/api/review/devices/bootstrap":
+        return _OWNER_ONLY
+    if re.fullmatch(r"/api/review/devices/(?:[a-f0-9-]{36}|route-id)/approve", normalized_path):
+        return _OWNER_ADMIN
+    if normalized_path == "/api/review/devices" or re.fullmatch(
+        r"/api/review/devices/(?:[a-f0-9-]{36}|route-id)/revoke", normalized_path
+    ):
+        return _ALL_ROLES
+    if normalized_path in {"/api/itsm/sync", "/api/servicenow/sync", "/api/cases", "/api/cases/page"}:
         return _RUN_OPERATORS
     if normalized_path == "/api/workflows":
         return _RUN_OPERATORS
     if re.fullmatch(r"/api/v1/workflows/[^/]+/runs", normalized_path):
         return _RUN_OPERATORS
+    if re.fullmatch(r"/api/v1/runs/[^/]+/(?:decision|publish|reconcile-publication)", normalized_path):
+        return _APPROVERS
     if re.fullmatch(
         r"/api/workflows/[^/]+/(?:decision|publish-ticket-reply|reconcile-ticket-reply|simulate-publication)",
         normalized_path,
@@ -265,21 +291,39 @@ def required_action(method: str, path: str) -> str | None:
         return None
     if method in {"GET", "HEAD"}:
         return "read_support_data"
+    if method == "POST" and normalized_path == "/api/review/devices/bootstrap":
+        return "bootstrap_review_device"
+    if method == "POST" and re.fullmatch(
+        r"/api/review/devices/(?:[a-f0-9-]{36}|route-id)/approve", normalized_path
+    ):
+        return "approve_review_device"
+    if method == "POST" and (
+        normalized_path == "/api/review/devices"
+        or re.fullmatch(r"/api/review/devices/(?:[a-f0-9-]{36}|route-id)/revoke", normalized_path)
+    ):
+        return "read_support_data"
+    if method == "POST" and normalized_path == "/api/review/envelopes":
+        return "read_support_data"
     if normalized_path == "/api/setup" or normalized_path.startswith("/api/setup/"):
         return "manage_connections"
     if method == "PUT" and normalized_path == "/api/retention/policy":
         return "manage_retention_policy"
     if re.fullmatch(r"/api/workflows/[^/]+/decision", normalized_path):
         return "approve_draft"
+    if re.fullmatch(r"/api/v1/runs/[^/]+/decision", normalized_path):
+        return "approve_draft"
     if re.fullmatch(
         r"/api/workflows/[^/]+/(?:publish-ticket-reply|reconcile-ticket-reply|simulate-publication)",
         normalized_path,
     ):
         return "publish_ticket_reply"
+    if re.fullmatch(r"/api/v1/runs/[^/]+/(?:publish|reconcile-publication)", normalized_path):
+        return "publish_ticket_reply"
     if (
         normalized_path
         in {
             "/api/cases",
+            "/api/cases/page",
             "/api/itsm/sync",
             "/api/servicenow/sync",
             "/api/workflows",

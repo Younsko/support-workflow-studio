@@ -10,6 +10,12 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+BACKEND_DIRECTORY = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIRECTORY))
+
+from scripts.synthetic_environment import remove_secret_environment
+
 _CLEARED_ENVIRONMENT = (
     "MODEL_API_KEY",
     "MODEL_API_KEY_FILE",
@@ -83,6 +89,7 @@ def build_demo_environment(
     demo_state_directory.mkdir(parents=True, exist_ok=True)
 
     environment = dict(source_environment)
+    remove_secret_environment(environment)
     for name in _CLEARED_ENVIRONMENT:
         environment[name] = ""
     environment.update(

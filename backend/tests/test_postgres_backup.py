@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from app import postgres_backup
+
+
+def archive_checksum(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_postgres_backup_uses_service_name_verifies_archive_and_reports_hash(
@@ -116,6 +121,7 @@ def test_postgres_restore_checks_empty_target_then_restores_atomically(
         "isolated-restore",
         "support_restore_test",
         archive,
+        expected_sha256=archive_checksum(archive),
         confirm_empty_target=True,
         confirm_trusted_archive=True,
     )
@@ -136,6 +142,49 @@ def test_postgres_restore_checks_empty_target_then_restores_atomically(
         "--no-privileges",
     ]
     assert commands[2][-2:] == ["service=isolated-restore", str(archive)]
+
+
+def test_postgres_restore_rejects_an_archive_without_the_recorded_checksum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "runner.dump"
+    archive.write_bytes(b"archive whose hash was not approved")
+    monkeypatch.setattr(
+        postgres_backup.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("Checksum failure must precede database access."),
+    )
+
+    with pytest.raises(RuntimeError, match="SHA-256 did not match"):
+        postgres_backup.restore_postgres_backup(
+            "isolated-restore",
+            "support_restore_test",
+            archive,
+            expected_sha256="0" * 64,
+            confirm_empty_target=True,
+            confirm_trusted_archive=True,
+        )
+
+
+@pytest.mark.parametrize("checksum", ["", "not-a-hash", "0" * 63, "g" * 64])
+def test_postgres_restore_rejects_invalid_expected_checksum_before_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checksum: str
+) -> None:
+    monkeypatch.setattr(
+        postgres_backup.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("Invalid checksum must be rejected before I/O."),
+    )
+
+    with pytest.raises(ValueError, match="expected archive SHA-256"):
+        postgres_backup.restore_postgres_backup(
+            "isolated-restore",
+            "support_restore_test",
+            tmp_path / "missing.dump",
+            expected_sha256=checksum,
+            confirm_empty_target=True,
+            confirm_trusted_archive=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -185,6 +234,7 @@ def test_postgres_restore_refuses_a_nonempty_or_mismatched_target(
             "restore-target",
             "support_restore_test",
             archive,
+            expected_sha256=archive_checksum(archive),
             confirm_empty_target=True,
             confirm_trusted_archive=True,
         )
@@ -216,6 +266,7 @@ def test_postgres_restore_rolls_back_on_restore_failure(
             "restore-target",
             "support_restore_test",
             archive,
+            expected_sha256=archive_checksum(archive),
             confirm_empty_target=True,
             confirm_trusted_archive=True,
         )

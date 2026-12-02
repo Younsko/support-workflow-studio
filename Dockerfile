@@ -19,7 +19,7 @@ COPY pyproject.toml ./
 COPY backend ./backend
 RUN rm -rf backend/app/static
 COPY --from=frontend-build /src/backend/app/static ./backend/app/static
-RUN python -m pip install --no-cache-dir '.[postgres]' \
+RUN python -m pip install --no-cache-dir '.[postgres,private-review]' \
     && mkdir -p /var/lib/support-workflow \
     && chown -R 10001:10001 /var/lib/support-workflow
 

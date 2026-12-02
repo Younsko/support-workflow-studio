@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -24,17 +25,38 @@ WORKSPACE_ROLES = frozenset(
     {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}
 )
 _SAFE_WORKSPACE_ID = re.compile(r"^[a-f0-9]{32}$")
-CURRENT_SCHEMA_VERSION = 14
+CURRENT_SCHEMA_VERSION = 18
 _SCHEMA_MIGRATION_LOCK_KEY = 0x53575343504D4554
+_AUDIT_RETENTION_SWEEP_LOCK_KEY = 0x5357534155444954
+_RUNNER_HANDOFF_SWEEP_LOCK_KEY = 0x53575348414E4446
 _ADMIN_RATE_WINDOW = timedelta(hours=1)
 _INVITATION_RATE_LIMIT = 10
 _RUNNER_ENROLLMENT_RATE_LIMIT = 5
 _RUNNER_CREDENTIAL_ROTATION_RATE_LIMIT = 5
 _RUNNER_CREDENTIAL_OVERLAP = timedelta(minutes=15)
+_RUNNER_RENEWAL_WINDOW = timedelta(days=30)
+_RUNNER_ENROLLMENT_DURATION = timedelta(days=90)
 _WORKSPACE_CREATE_RATE_WINDOW = timedelta(days=1)
 _WORKSPACE_CREATE_RATE_LIMIT = 5
 _RUNNER_EVENT_RATE_WINDOW = timedelta(hours=1)
 _RUNNER_EVENT_RATE_LIMIT = 1000
+_OIDC_CALLBACK_RATE_WINDOW = timedelta(seconds=60)
+_OIDC_CALLBACK_RATE_LIMIT = 20
+
+
+def _oidc_rate_source_reference(
+    audit_hash_key: bytes, source_address: str, purpose: Literal["callback", "refresh"]
+) -> str:
+    return hmac.new(
+        audit_hash_key,
+        b"support-workflow-control-plane-oidc-source:v1:"
+        + purpose.encode("ascii")
+        + b":"
+        + source_address.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 _RUNNER_ACTION_ROLES = {
     "read_support_data": frozenset(WORKSPACE_ROLES),
     "edit_workflow": frozenset({"Owner", "Admin", "Builder"}),
@@ -43,6 +65,8 @@ _RUNNER_ACTION_ROLES = {
     "manage_connections": frozenset({"Owner", "Admin"}),
     "manage_retention_policy": frozenset({"Owner", "Admin"}),
     "publish_ticket_reply": frozenset({"Owner", "Admin", "Approver"}),
+    "bootstrap_review_device": frozenset({"Owner"}),
+    "approve_review_device": frozenset({"Owner", "Admin"}),
 }
 
 
@@ -97,9 +121,9 @@ class RunnerHandoffInvalid(PermissionError):
 
 
 class RateLimitExceeded(RuntimeError):
-    def __init__(self, retry_after_seconds: int) -> None:
+    def __init__(self, retry_after_seconds: int, message: str | None = None) -> None:
         self.retry_after_seconds = max(1, retry_after_seconds)
-        super().__init__("This workspace action is temporarily rate limited.")
+        super().__init__(message or "This workspace action is temporarily rate limited.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +163,64 @@ class PostgresControlPlaneStore:
             hashlib.sha256,
         ).hexdigest()
         return f"sub:v1:{digest}"
+
+    def runner_case_reference(self, workspace_id: str, case_id: str) -> str:
+        """Return a stable workspace-scoped reference without storing a ticket ID."""
+        digest = hmac.new(
+            self.audit_hash_key,
+            b"support-workflow-control-plane-case:v1:"
+            + workspace_id.encode("ascii")
+            + b":"
+            + case_id.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"case:v1:{digest}"
+
+    def _runner_event_payload_hash(self, event: Mapping[str, object]) -> str:
+        serialized = json.dumps(
+            event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hmac.new(
+            self.audit_hash_key,
+            b"support-workflow-control-plane-runner-event:v1:" + serialized,
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _pseudonymize_legacy_runner_event_cases(self, connection) -> None:
+        """Scrub ticket IDs and unkeyed event fingerprints from old runner audit rows."""
+        rows = connection.execute(
+            """SELECT workspace_id, runner_id, event_id, case_id, payload
+               FROM cp_runner_events FOR UPDATE"""
+        ).fetchall()
+        for row in rows:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if not isinstance(payload, dict):
+                raise TypeError("A stored runner audit payload cannot be migrated safely.")
+            case_reference = self.runner_case_reference(
+                str(row["workspace_id"]), str(row["case_id"])
+            )
+            if (
+                row["case_id"] == case_reference
+                and payload.get("case_id") == case_reference
+            ):
+                continue
+            payload_hash = self._runner_event_payload_hash(payload)
+            sanitized = dict(payload)
+            sanitized["case_id"] = case_reference
+            connection.execute(
+                """UPDATE cp_runner_events SET case_id=%s, payload=%s, payload_hash=%s
+                   WHERE workspace_id=%s AND runner_id=%s AND event_id=%s""",
+                (
+                    case_reference,
+                    self._jsonb(sanitized),
+                    payload_hash,
+                    row["workspace_id"],
+                    row["runner_id"],
+                    row["event_id"],
+                ),
+            )
 
     @staticmethod
     def database_target(dsn: str) -> tuple[str, str, str]:
@@ -331,6 +413,21 @@ class PostgresControlPlaneStore:
                 "CREATE INDEX IF NOT EXISTS cp_runner_session_handoffs_by_expiry ON cp_runner_session_handoffs(expires_at)",
             ),
             14: (),
+            15: (
+                """CREATE TABLE IF NOT EXISTS cp_oidc_callback_rate_limits (
+                    source_reference TEXT NOT NULL CHECK(length(source_reference)=64),
+                    occurred_at TIMESTAMPTZ NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_oidc_callback_rate_limits_window ON cp_oidc_callback_rate_limits(source_reference, occurred_at)",
+            ),
+            16: (
+                "ALTER TABLE cp_workspaces ADD COLUMN IF NOT EXISTS audit_retention_days INTEGER NOT NULL DEFAULT 365 CHECK(audit_retention_days BETWEEN 30 AND 3650)",
+            ),
+            17: (
+                "ALTER TABLE cp_runners ADD COLUMN IF NOT EXISTS last_event_sequence BIGINT NOT NULL DEFAULT 0 CHECK(last_event_sequence>=0)",
+                "UPDATE cp_runners r SET last_event_sequence=GREATEST(r.last_event_sequence,COALESCE((SELECT MAX(e.sequence) FROM cp_runner_events e WHERE e.workspace_id=r.workspace_id AND e.runner_id=r.id),0))",
+            ),
+            18: (),
         }
         with self._connect() as connection:
             # Horizontal control-plane instances can initialize against the same
@@ -359,6 +456,8 @@ class PostgresControlPlaneStore:
                     connection.execute(statement)
                 if version == 14:
                     self._pseudonymize_legacy_audit_events(connection)
+                if version == 18:
+                    self._pseudonymize_legacy_runner_event_cases(connection)
                 connection.execute(
                     "INSERT INTO control_plane_schema_migrations(version) VALUES (%s)",
                     (version,),
@@ -437,6 +536,121 @@ class PostgresControlPlaneStore:
         ).fetchone()
         if row is None:
             raise WorkspaceNotFound(workspace_id)
+
+    def consume_oidc_auth_attempt(
+        self,
+        source_address: str,
+        *,
+        purpose: Literal["callback", "refresh"] = "callback",
+        now: datetime | None = None,
+    ) -> None:
+        """Apply a cross-instance OIDC quota without retaining source IPs."""
+        if purpose not in {"callback", "refresh"}:
+            raise ValueError("Unsupported OIDC rate-limit purpose.")
+        if not isinstance(source_address, str) or not source_address or len(source_address) > 64:
+            source_address = "unknown"
+        occurred_at = now or datetime.now(UTC)
+        if occurred_at.tzinfo is None:
+            occurred_at = occurred_at.replace(tzinfo=UTC)
+        occurred_at = occurred_at.astimezone(UTC)
+        source_reference = _oidc_rate_source_reference(
+            self.audit_hash_key, source_address, purpose
+        )
+        lock_key = int.from_bytes(bytes.fromhex(source_reference[:16]), "big", signed=True)
+        with self._connect() as connection:
+            connection.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            cutoff = occurred_at - _OIDC_CALLBACK_RATE_WINDOW
+            recent = connection.execute(
+                """SELECT occurred_at FROM cp_oidc_callback_rate_limits
+                   WHERE source_reference=%s AND occurred_at>%s
+                   ORDER BY occurred_at ASC LIMIT %s""",
+                (source_reference, cutoff, _OIDC_CALLBACK_RATE_LIMIT),
+            ).fetchall()
+            if len(recent) >= _OIDC_CALLBACK_RATE_LIMIT:
+                retry_after = math.ceil(
+                    (recent[0]["occurred_at"] + _OIDC_CALLBACK_RATE_WINDOW - occurred_at).total_seconds()
+                )
+                raise RateLimitExceeded(retry_after, "Sign-in is temporarily rate limited.")
+            connection.execute(
+                "INSERT INTO cp_oidc_callback_rate_limits(source_reference, occurred_at) VALUES (%s, %s)",
+                (source_reference, occurred_at),
+            )
+            connection.execute(
+                "DELETE FROM cp_oidc_callback_rate_limits WHERE occurred_at<=%s",
+                (occurred_at - timedelta(days=2),),
+            )
+
+    @staticmethod
+    def _purge_expired_audit_events(
+        connection, workspace_id: str, *, now: datetime
+    ) -> tuple[int, int]:
+        retention = connection.execute(
+            "SELECT audit_retention_days FROM cp_workspaces WHERE id=%s",
+            (workspace_id,),
+        ).fetchone()
+        if retention is None:
+            raise WorkspaceNotFound(workspace_id)
+        cutoff = now - timedelta(days=int(retention["audit_retention_days"]))
+        control_events = connection.execute(
+            "DELETE FROM cp_audit_events WHERE workspace_id=%s AND occurred_at<%s",
+            (workspace_id, cutoff),
+        )
+        runner_events = connection.execute(
+            "DELETE FROM cp_runner_events WHERE workspace_id=%s AND received_at<%s",
+            (workspace_id, cutoff),
+        )
+        return control_events.rowcount, runner_events.rowcount
+
+    def purge_expired_audit_events(self) -> tuple[int, int]:
+        """Purge expired workspace and runner audit rows once across app workers."""
+        now = datetime.now(UTC)
+        control_count = 0
+        runner_count = 0
+        with self._connect() as connection:
+            acquired = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(%s) AS acquired",
+                (_AUDIT_RETENTION_SWEEP_LOCK_KEY,),
+            ).fetchone()
+            if not acquired["acquired"]:
+                return 0, 0
+            workspace_ids = connection.execute(
+                "SELECT id FROM cp_workspaces ORDER BY id"
+            ).fetchall()
+            for row in workspace_ids:
+                control_deleted, runner_deleted = self._purge_expired_audit_events(
+                    connection, row["id"], now=now
+                )
+                control_count += control_deleted
+                runner_count += runner_deleted
+        return control_count, runner_count
+
+    def purge_expired_runner_session_handoffs(self, *, batch_size: int = 500) -> int:
+        """Remove expired one-time browser-to-runner grants in bounded batches."""
+        if not 1 <= batch_size <= 5000:
+            raise ValueError("Handoff purge batch size must be from 1 to 5000.")
+        deleted_total = 0
+        with self._connect() as connection:
+            acquired = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(%s) AS acquired",
+                (_RUNNER_HANDOFF_SWEEP_LOCK_KEY,),
+            ).fetchone()
+            if not acquired["acquired"]:
+                return 0
+            while True:
+                deleted = connection.execute(
+                    """WITH expired AS (
+                           SELECT id FROM cp_runner_session_handoffs
+                           WHERE expires_at<=clock_timestamp()
+                           ORDER BY expires_at LIMIT %s
+                       )
+                       DELETE FROM cp_runner_session_handoffs AS handoff
+                       USING expired WHERE handoff.id=expired.id""",
+                    (batch_size,),
+                ).rowcount
+                deleted_total += deleted
+                if deleted < batch_size:
+                    break
+        return deleted_total
 
     @staticmethod
     def _check_admin_rate_limit(
@@ -982,6 +1196,9 @@ class PostgresControlPlaneStore:
         with self._connect() as connection:
             role = self._require_member(connection, workspace_id, subject)
             self._require_admin(role)
+            self._purge_expired_audit_events(
+                connection, workspace_id, now=datetime.now(UTC)
+            )
             rows = connection.execute(
                 """SELECT id, actor_subject, event_type, target_type, target_id, occurred_at
                    FROM cp_audit_events WHERE workspace_id=%s
@@ -1031,6 +1248,124 @@ class PostgresControlPlaneStore:
         combined.sort(key=lambda event: (event["occurred_at"], event.get("sequence", 0)), reverse=True)
         return combined[:limit]
 
+    def runner_event_storage_report(
+        self, workspace_id: str, subject: str
+    ) -> dict[str, object]:
+        """Return workspace-scoped aggregate storage metadata without event payloads."""
+        self._validate_workspace_id(workspace_id)
+        with self._connect() as connection:
+            role = self._require_member(connection, workspace_id, subject)
+            self._require_admin(role)
+            self._purge_expired_audit_events(
+                connection, workspace_id, now=datetime.now(UTC)
+            )
+            retention = connection.execute(
+                "SELECT audit_retention_days FROM cp_workspaces WHERE id=%s",
+                (workspace_id,),
+            ).fetchone()
+            total = connection.execute(
+                """SELECT COUNT(*) AS row_count, MIN(received_at) AS oldest_received_at,
+                          MAX(received_at) AS newest_received_at
+                   FROM cp_runner_events WHERE workspace_id=%s""",
+                (workspace_id,),
+            ).fetchone()
+            groups = connection.execute(
+                """SELECT event_type, COUNT(*) AS row_count,
+                          MIN(received_at) AS oldest_received_at,
+                          MAX(received_at) AS newest_received_at
+                   FROM cp_runner_events WHERE workspace_id=%s
+                   GROUP BY event_type ORDER BY event_type""",
+                (workspace_id,),
+            ).fetchall()
+            control_total = connection.execute(
+                """SELECT COUNT(*) AS row_count, MIN(occurred_at) AS oldest_occurred_at,
+                          MAX(occurred_at) AS newest_occurred_at
+                   FROM cp_audit_events WHERE workspace_id=%s""",
+                (workspace_id,),
+            ).fetchone()
+            control_groups = connection.execute(
+                """SELECT event_type, COUNT(*) AS row_count,
+                          MIN(occurred_at) AS oldest_occurred_at,
+                          MAX(occurred_at) AS newest_occurred_at
+                   FROM cp_audit_events WHERE workspace_id=%s
+                   GROUP BY event_type ORDER BY event_type""",
+                (workspace_id,),
+            ).fetchall()
+
+        def iso(value: object) -> str | None:
+            return value.isoformat() if isinstance(value, datetime) else None
+
+        return {
+            "scope": "workspace_audit_metadata",
+            "payloads_included": False,
+            "retention_policy": "workspace_days",
+            "retention_days": int(retention["audit_retention_days"]),
+            "row_count": int(total["row_count"]),
+            "oldest_received_at": iso(total["oldest_received_at"]),
+            "newest_received_at": iso(total["newest_received_at"]),
+            "by_event_type": [
+                {
+                    "event_type": row["event_type"],
+                    "row_count": int(row["row_count"]),
+                    "oldest_received_at": iso(row["oldest_received_at"]),
+                    "newest_received_at": iso(row["newest_received_at"]),
+                }
+                for row in groups
+            ],
+            "control_plane": {
+                "row_count": int(control_total["row_count"]),
+                "oldest_occurred_at": iso(control_total["oldest_occurred_at"]),
+                "newest_occurred_at": iso(control_total["newest_occurred_at"]),
+                "by_event_type": [
+                    {
+                        "event_type": row["event_type"],
+                        "row_count": int(row["row_count"]),
+                        "oldest_occurred_at": iso(row["oldest_occurred_at"]),
+                        "newest_occurred_at": iso(row["newest_occurred_at"]),
+                    }
+                    for row in control_groups
+                ],
+            },
+        }
+
+    def set_audit_retention(
+        self,
+        workspace_id: str,
+        subject: str,
+        retention_days: int,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        self._validate_workspace_id(workspace_id)
+        if isinstance(retention_days, bool) or not 30 <= retention_days <= 3650:
+            raise ValueError("Audit retention must be between 30 and 3650 days.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._connect() as connection:
+            self._lock_workspace(connection, workspace_id)
+            role = self._require_member(connection, workspace_id, subject)
+            self._require_admin(role)
+            connection.execute(
+                "UPDATE cp_workspaces SET audit_retention_days=%s WHERE id=%s",
+                (retention_days, workspace_id),
+            )
+            self._audit(
+                connection,
+                workspace_id=workspace_id,
+                actor_subject=subject,
+                event_type="audit.retention_changed",
+                target_type="workspace",
+                target_id=workspace_id,
+                now=timestamp,
+            )
+            purged_control, purged_runner = self._purge_expired_audit_events(
+                connection, workspace_id, now=timestamp
+            )
+        return {
+            "retention_days": retention_days,
+            "purged_control_events": purged_control,
+            "purged_runner_events": purged_runner,
+        }
+
     def record_runner_events(
         self,
         runner_id: str,
@@ -1052,7 +1387,8 @@ class PostgresControlPlaneStore:
         with self._connect() as connection:
             runner = connection.execute(
                 """SELECT workspace_id, token_hash, previous_token_hash,
-                          previous_token_expires_at, expires_at, revoked_at
+                          previous_token_expires_at, expires_at, revoked_at,
+                          last_event_sequence
                    FROM cp_runners WHERE id=%s FOR UPDATE""",
                 (runner_id,),
             ).fetchone()
@@ -1063,6 +1399,7 @@ class PostgresControlPlaneStore:
                 )
             ):
                 raise RunnerCredentialInvalid("Runner credential is invalid.")
+            last_event_sequence = int(runner["last_event_sequence"])
 
             cutoff = timestamp - _RUNNER_EVENT_RATE_WINDOW
             recent = connection.execute(
@@ -1074,13 +1411,8 @@ class PostgresControlPlaneStore:
             recent_count = int(recent["count"])
             new_event_count = 0
 
-            import json
-
             for event in events:
-                serialized = json.dumps(
-                    event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                )
-                event_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+                event_hash = self._runner_event_payload_hash(event)
                 existing = connection.execute(
                     """SELECT payload_hash FROM cp_runner_events
                        WHERE workspace_id=%s AND runner_id=%s AND event_id=%s""",
@@ -1098,6 +1430,13 @@ class PostgresControlPlaneStore:
                 ).fetchone()
                 if sequence_owner is not None:
                     raise WorkspaceConflict("A runner event sequence was reused.")
+                sequence = int(event["sequence"])
+                if sequence <= last_event_sequence:
+                    # The payload may already have expired under workspace
+                    # retention. Acknowledge and discard it; never reinsert it
+                    # as a new event after its original row has been purged.
+                    accepted.append(str(event["event_id"]))
+                    continue
                 if recent_count + new_event_count >= _RUNNER_EVENT_RATE_LIMIT:
                     oldest = recent["oldest"] or timestamp
                     retry_after = math.ceil(
@@ -1107,6 +1446,10 @@ class PostgresControlPlaneStore:
                 occurred_at = event["occurred_at"]
                 if isinstance(occurred_at, str):
                     occurred_at = datetime.fromisoformat(occurred_at)
+                case_reference = self.runner_case_reference(
+                    str(runner["workspace_id"]), str(event["case_id"])
+                )
+                sanitized_event = {**event, "case_id": case_reference}
                 connection.execute(
                     """INSERT INTO cp_runner_events(
                         workspace_id, runner_id, event_id, sequence, run_id, case_id,
@@ -1114,13 +1457,22 @@ class PostgresControlPlaneStore:
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         runner["workspace_id"], runner_id, event["event_id"],
-                        event["sequence"], event["run_id"], event["case_id"],
-                        event["event_type"], occurred_at, self._jsonb(event),
+                        event["sequence"], event["run_id"], case_reference,
+                        event["event_type"], occurred_at, self._jsonb(sanitized_event),
                         event_hash, timestamp,
                     ),
                 )
                 accepted.append(str(event["event_id"]))
                 new_event_count += 1
+                last_event_sequence = sequence
+            if new_event_count:
+                connection.execute(
+                    "UPDATE cp_runners SET last_event_sequence=%s WHERE id=%s",
+                    (last_event_sequence, runner_id),
+                )
+                self._purge_expired_audit_events(
+                    connection, runner["workspace_id"], now=timestamp
+                )
         return accepted
 
     def create_runner_enrollment(
@@ -1675,4 +2027,88 @@ class PostgresControlPlaneStore:
                 "UPDATE cp_runners SET last_heartbeat_at=%s WHERE id=%s",
                 (timestamp, runner_id),
             )
-        return {"runner_id": runner_id, "last_heartbeat_at": timestamp.isoformat()}
+        return {
+            "runner_id": runner_id,
+            "last_heartbeat_at": timestamp.isoformat(),
+            "expires_at": row["expires_at"].isoformat(),
+            "credential_renewal_due": row["expires_at"] <= timestamp + _RUNNER_RENEWAL_WINDOW,
+        }
+
+    def renew_runner_credential(
+        self,
+        runner_id: str,
+        current_token: str,
+        proposed_token: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Idempotently rotate a runner token and extend its enrollment by 90 days."""
+        if (
+            not _SAFE_WORKSPACE_ID.fullmatch(runner_id)
+            or len(current_token) < 32
+            or len(proposed_token) < 32
+            or current_token == proposed_token
+        ):
+            raise RunnerCredentialInvalid("Runner credential renewal is invalid.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        current_hash = hashlib.sha256(current_token.encode("utf-8")).hexdigest()
+        proposed_hash = hashlib.sha256(proposed_token.encode("utf-8")).hexdigest()
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT id, workspace_id, token_hash, previous_token_hash,
+                          previous_token_expires_at, expires_at, revoked_at
+                   FROM cp_runners WHERE id=%s FOR UPDATE""",
+                (runner_id,),
+            ).fetchone()
+            if row is None or row["revoked_at"] is not None:
+                raise RunnerCredentialInvalid("Runner credential is invalid.")
+
+            # A timed-out response can be retried with the same pending token.
+            # Confirm it only while the old credential is still in its overlap.
+            if (
+                row["token_hash"] == proposed_hash
+                and row["previous_token_hash"] == current_hash
+                and row["previous_token_expires_at"] is not None
+                and row["previous_token_expires_at"] > timestamp
+            ):
+                return {
+                    "runner_id": runner_id,
+                    "expires_at": row["expires_at"].isoformat(),
+                    "credential_renewed": True,
+                }
+
+            if row["token_hash"] != current_hash or row["expires_at"] <= timestamp:
+                raise RunnerCredentialInvalid("Runner credential is invalid.")
+            if row["expires_at"] > timestamp + _RUNNER_RENEWAL_WINDOW:
+                return {
+                    "runner_id": runner_id,
+                    "expires_at": row["expires_at"].isoformat(),
+                    "credential_renewed": False,
+                }
+
+            expiration = timestamp + _RUNNER_ENROLLMENT_DURATION
+            previous_expiry = min(timestamp + _RUNNER_CREDENTIAL_OVERLAP, expiration)
+            connection.execute(
+                """UPDATE cp_runners
+                   SET previous_token_hash=token_hash,
+                       previous_token_expires_at=%s,
+                       token_hash=%s,
+                       expires_at=%s
+                   WHERE id=%s""",
+                (previous_expiry, proposed_hash, expiration, runner_id),
+            )
+            self._audit(
+                connection,
+                workspace_id=row["workspace_id"],
+                actor_subject=f"runner:{runner_id}",
+                event_type="runner.credential_auto_renewed",
+                target_type="runner",
+                target_id=runner_id,
+                now=timestamp,
+            )
+        return {
+            "runner_id": runner_id,
+            "expires_at": expiration.isoformat(),
+            "previous_credential_expires_at": previous_expiry.isoformat(),
+            "credential_renewed": True,
+        }

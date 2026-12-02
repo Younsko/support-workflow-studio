@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 from scripts.benchmark_synthetic_runner import run_benchmark
 
@@ -15,7 +17,12 @@ def test_benchmark_rejects_invalid_workload_sizes(
         run_benchmark(request_count, client_workers)
 
 
-def test_synthetic_runner_benchmark_reports_restart_recovery() -> None:
+def test_synthetic_runner_benchmark_reports_restart_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JSM_API_TOKEN", "synthetic-test-secret")
+    monkeypatch.setenv("OLLAMA_API_KEY_FILE", "C:/synthetic-test-secret-path")
+
     result = run_benchmark(request_count=2, client_workers=2)
 
     assert result["scope"] == "single local Uvicorn worker; synthetic tickets; demo provider; SQLite"
@@ -26,3 +33,5 @@ def test_synthetic_runner_benchmark_reports_restart_recovery() -> None:
     assert result["recovery"]["workflow_started_events_for_replayed_run"] == 1  # type: ignore[index]
     assert result["recovery"]["resumed_run_attempt_count"] == 2  # type: ignore[index]
     assert result["guardrails"]["external_model_calls"] == 0  # type: ignore[index]
+    assert os.environ["JSM_API_TOKEN"] == "synthetic-test-secret"
+    assert os.environ["OLLAMA_API_KEY_FILE"] == "C:/synthetic-test-secret-path"

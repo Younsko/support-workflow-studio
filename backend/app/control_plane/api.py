@@ -10,12 +10,15 @@ ticket content stays in the support runner and never passes through a relay here
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import logging
 import os
 import re
 import secrets
 import threading
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -37,6 +40,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..secret_sources import SecretSourceError, read_secret_from_env
 from .auth import (
     CONTROL_PLANE_SESSION_COOKIE,
     AuthenticationError,
@@ -80,6 +84,45 @@ from .store import (
 Role = Literal["Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"]
 _EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _SLUG_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])$")
+_AUDIT_RETENTION_SWEEP_INTERVAL_SECONDS = 3600
+CONTROL_PLANE_REFRESH_COOKIE = "__Secure-support-workflow-refresh"
+_MAX_BROWSER_REFRESH_AGE_SECONDS = 30 * 24 * 60 * 60
+
+
+@asynccontextmanager
+async def _control_plane_lifespan(app: FastAPI):
+    async def retention_sweeper() -> None:
+        while True:
+            await asyncio.sleep(_AUDIT_RETENTION_SWEEP_INTERVAL_SECONDS)
+            control_store = app.state.control_plane_store
+            if not isinstance(control_store, PostgresControlPlaneStore):
+                continue
+            try:
+                await asyncio.to_thread(control_store.purge_expired_audit_events)
+            except Exception as exc:  # noqa: BLE001 - keep transient DB errors from stopping future sweeps.
+                logging.getLogger(__name__).warning(
+                    "Workspace audit-retention sweep failed (%s).",
+                    type(exc).__name__,
+                )
+            try:
+                await asyncio.to_thread(
+                    control_store.purge_expired_runner_session_handoffs
+                )
+            except Exception as exc:  # noqa: BLE001 - retry transient cleanup errors next hour.
+                logging.getLogger(__name__).warning(
+                    "Expired runner-handoff cleanup failed (%s).",
+                    type(exc).__name__,
+                )
+
+    task = asyncio.create_task(retention_sweeper())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 class WorkspaceCreate(BaseModel):
@@ -139,6 +182,46 @@ class BrowserAuthorizationCode(BaseModel):
     nonce: str = Field(pattern=r"^[A-Za-z0-9_-]{32,128}$", repr=False)
 
 
+def _browser_refresh_max_age(tokens: dict[str, object]) -> int | None:
+    raw_age = tokens.get("refresh_expires_in")
+    if raw_age is None:
+        return None
+    if isinstance(raw_age, bool) or not isinstance(raw_age, int) or raw_age <= 0:
+        raise AuthenticationError("The refresh token lifetime is invalid.")
+    return min(raw_age, _MAX_BROWSER_REFRESH_AGE_SECONDS)
+
+
+def _set_browser_refresh_cookie(
+    response: Response, token: str, *, max_age: int | None
+) -> None:
+    response.set_cookie(
+        key=CONTROL_PLANE_REFRESH_COOKIE,
+        value=token,
+        max_age=max_age,
+        path="/api/v1/auth",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+
+
+def _clear_browser_auth_cookies(response: Response) -> None:
+    response.delete_cookie(
+        key=CONTROL_PLANE_SESSION_COOKIE,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    response.delete_cookie(
+        key=CONTROL_PLANE_REFRESH_COOKIE,
+        path="/api/v1/auth",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+
+
 class MemberRoleChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -177,6 +260,12 @@ class RunnerApplicationUrlUpdate(BaseModel):
         return normalize_runner_application_url(value)
 
 
+class AuditRetentionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    retention_days: int = Field(ge=30, le=3650)
+
+
 class RunnerActionAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -187,6 +276,8 @@ class RunnerActionAuthorization(BaseModel):
         "approve_draft",
         "manage_connections",
         "publish_ticket_reply",
+        "bootstrap_review_device",
+        "approve_review_device",
     ]
 
 
@@ -340,6 +431,21 @@ def _configured_oidc_browser_client() -> tuple[str, str] | None:
     return client_id, redirect_uri
 
 
+def _configured_oidc_audience_parameter() -> str:
+    parameter = os.getenv("CONTROL_PLANE_OIDC_AUDIENCE_PARAMETER", "audience")
+    parameter = parameter.strip().casefold()
+    if parameter not in {"audience", "resource", "none"}:
+        raise RuntimeError(
+            "CONTROL_PLANE_OIDC_AUDIENCE_PARAMETER must be audience, resource, or none."
+        )
+    return parameter
+
+
+def _oidc_token_audience_parameter(audience: str) -> dict[str, str]:
+    parameter = _configured_oidc_audience_parameter()
+    return {} if parameter == "none" else {parameter: audience}
+
+
 def _oidc_discovery_url(issuer: str) -> str:
     parsed = urlsplit(issuer)
     path = parsed.path.rstrip("/")
@@ -411,12 +517,23 @@ def get_control_plane_store(request: Request) -> PostgresControlPlaneStore:
     store = request.app.state.control_plane_store
     if store is not None:
         return store
-    dsn = os.getenv("SUPPORT_CONTROL_PLANE_DATABASE_URL", "").strip()
+    try:
+        dsn = read_secret_from_env("SUPPORT_CONTROL_PLANE_DATABASE_URL")
+    except SecretSourceError as exc:
+        raise HTTPException(
+            status_code=503, detail="Control-plane storage is not configured."
+        ) from exc
     if not dsn:
         raise HTTPException(
             status_code=503, detail="Control-plane storage is not configured."
         )
-    audit_hash_secret = os.getenv("CONTROL_PLANE_AUDIT_HASH_KEY", "")
+    try:
+        audit_hash_secret = read_secret_from_env("CONTROL_PLANE_AUDIT_HASH_KEY")
+    except SecretSourceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Control-plane audit pseudonymization is not configured.",
+        ) from exc
     if len(audit_hash_secret.encode("utf-8")) < 32:
         raise HTTPException(
             status_code=503,
@@ -461,6 +578,7 @@ def create_control_plane_app(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_control_plane_lifespan,
     )
     app.state.control_plane_store = store
     app.state.store_lock = threading.Lock()
@@ -532,7 +650,25 @@ def create_control_plane_app(
     def ready(
         control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
     ) -> dict[str, object]:
-        control_store.check_ready()
+        try:
+            control_store.check_ready()
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Control-plane database readiness failed (%s).", type(exc).__name__
+            )
+            raise HTTPException(
+                status_code=503, detail="Control-plane storage is unavailable."
+            ) from exc
+        try:
+            OIDCConfig.from_env()
+            if _configured_oidc_browser_client() is None:
+                raise RuntimeError("The browser OIDC client is not configured.")
+            SessionSigningConfig.from_env()
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Control-plane identity and session signing are not ready.",
+            ) from exc
         return {"status": "ready"}
 
     @app.get("/api/v1/auth/config")
@@ -540,11 +676,13 @@ def create_control_plane_app(
         try:
             oidc = OIDCConfig.from_env()
             browser_client = _configured_oidc_browser_client()
+            audience_parameter = _configured_oidc_audience_parameter()
         except RuntimeError:
             return {
                 "configured": False,
                 "issuer": None,
                 "audience": None,
+                "audience_parameter": None,
                 "client_id": None,
                 "redirect_uri": None,
             }
@@ -553,6 +691,7 @@ def create_control_plane_app(
                 "configured": False,
                 "issuer": oidc.issuer,
                 "audience": oidc.audience,
+                "audience_parameter": audience_parameter,
                 "client_id": None,
                 "redirect_uri": None,
             }
@@ -561,6 +700,7 @@ def create_control_plane_app(
             "configured": True,
             "issuer": oidc.issuer,
             "audience": oidc.audience,
+            "audience_parameter": audience_parameter,
             "client_id": client_id,
             "redirect_uri": redirect_uri,
         }
@@ -581,6 +721,12 @@ def create_control_plane_app(
         response: Response,
     ) -> dict[str, bool]:
         require_same_origin(request)
+        peer = request.client.host if request.client is not None else "unknown"
+        try:
+            source_address = str(ipaddress.ip_address(peer))
+        except ValueError:
+            source_address = "unknown"
+        get_control_plane_store(request).consume_oidc_auth_attempt(source_address)
         try:
             oidc = OIDCConfig.from_env()
             browser_client = _configured_oidc_browser_client()
@@ -625,9 +771,7 @@ def create_control_plane_app(
                     "redirect_uri": redirect_uri,
                     "code_verifier": body.code_verifier,
                 }
-                if oidc.audience:
-                    form["audience"] = oidc.audience
-                    form["resource"] = oidc.audience
+                form.update(_oidc_token_audience_parameter(oidc.audience))
                 token_response = await client.post(
                     token_endpoint,
                     data=form,
@@ -640,13 +784,23 @@ def create_control_plane_app(
                     raise AuthenticationError("The token response is invalid.")
                 access_token = tokens.get("access_token")
                 id_token = tokens.get("id_token")
+                refresh_token = tokens.get("refresh_token")
                 if (
                     not isinstance(access_token, str)
                     or not isinstance(id_token, str)
                     or len(access_token) > 16_384
                     or len(id_token) > 16_384
+                    or (
+                        refresh_token is not None
+                        and (
+                            not isinstance(refresh_token, str)
+                            or not refresh_token
+                            or len(refresh_token) > 4096
+                        )
+                    )
                 ):
                     raise AuthenticationError("The token response is invalid.")
+                refresh_max_age = _browser_refresh_max_age(tokens)
             principal = verify_access_token(access_token, oidc)
             id_subject, id_expires_at = verify_id_token(
                 id_token,
@@ -678,20 +832,175 @@ def create_control_plane_app(
             httponly=True,
             samesite="strict",
         )
+        if isinstance(refresh_token, str):
+            _set_browser_refresh_cookie(
+                response, refresh_token, max_age=refresh_max_age
+            )
+        else:
+            response.delete_cookie(
+                key=CONTROL_PLANE_REFRESH_COOKIE,
+                path="/api/v1/auth",
+                secure=True,
+                httponly=True,
+                samesite="strict",
+            )
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
         return {"authenticated": True}
 
-    @app.post("/api/v1/auth/logout")
-    def clear_browser_session(request: Request, response: Response) -> Response:
+    @app.post("/api/v1/auth/refresh")
+    async def refresh_browser_session(request: Request, response: Response):
         require_same_origin(request)
-        response.delete_cookie(
+        refresh_token = request.cookies.get(CONTROL_PLANE_REFRESH_COOKIE, "")
+        if not refresh_token or len(refresh_token) > 4096:
+            rejected = JSONResponse(
+                status_code=401,
+                content={"detail": "Browser session refresh is unavailable."},
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+            _clear_browser_auth_cookies(rejected)
+            return rejected
+        peer = request.client.host if request.client is not None else "unknown"
+        try:
+            source_address = str(ipaddress.ip_address(peer))
+        except ValueError:
+            source_address = "unknown"
+        try:
+            get_control_plane_store(request).consume_oidc_auth_attempt(
+                source_address, purpose="refresh"
+            )
+        except RateLimitExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="Sign-in is temporarily rate limited.",
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
+        try:
+            oidc = OIDCConfig.from_env()
+            browser_client = _configured_oidc_browser_client()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Identity login is not configured.") from exc
+        if browser_client is None:
+            raise HTTPException(status_code=503, detail="Identity login is not configured.")
+        client_id, _redirect_uri = browser_client
+        new_refresh_token: str | None = None
+        refresh_max_age: int | None = None
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(8.0, connect=3.0),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                discovery_response = await client.get(_oidc_discovery_url(oidc.issuer))
+                if not discovery_response.is_success:
+                    raise AuthenticationUnavailable(
+                        "The identity provider configuration is unavailable."
+                    )
+                discovery = discovery_response.json()
+                if (
+                    not isinstance(discovery, dict)
+                    or discovery.get("issuer") != oidc.issuer
+                    or discovery.get("jwks_uri") != oidc.jwks_uri
+                ):
+                    raise AuthenticationUnavailable(
+                        "The identity provider configuration is invalid."
+                    )
+                token_endpoint = _clean_oidc_endpoint(discovery.get("token_endpoint"))
+                if token_endpoint is None:
+                    raise AuthenticationUnavailable(
+                        "The identity provider token endpoint is invalid."
+                    )
+                form = {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                }
+                form.update(_oidc_token_audience_parameter(oidc.audience))
+                token_response = await client.post(
+                    token_endpoint,
+                    data=form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                if token_response.status_code in {400, 401, 403}:
+                    rejected = JSONResponse(
+                        status_code=401,
+                        content={"detail": "Browser session refresh was rejected."},
+                        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                    )
+                    _clear_browser_auth_cookies(rejected)
+                    return rejected
+                if not token_response.is_success:
+                    raise AuthenticationUnavailable(
+                        "The identity provider is temporarily unavailable."
+                    )
+                tokens = token_response.json()
+                if not isinstance(tokens, dict):
+                    raise AuthenticationError("The refresh response is invalid.")
+                access_token = tokens.get("access_token")
+                new_refresh_token = tokens.get("refresh_token")
+                if (
+                    not isinstance(access_token, str)
+                    or not access_token
+                    or len(access_token) > 16_384
+                    or (
+                        new_refresh_token is not None
+                        and (
+                            not isinstance(new_refresh_token, str)
+                            or not new_refresh_token
+                            or len(new_refresh_token) > 4096
+                        )
+                    )
+                ):
+                    raise AuthenticationError("The refresh response is invalid.")
+                if isinstance(new_refresh_token, str):
+                    refresh_max_age = _browser_refresh_max_age(tokens)
+            principal = verify_access_token(access_token, oidc)
+        except AuthenticationUnavailable as exc:
+            raise HTTPException(status_code=503, detail="The identity provider is temporarily unavailable.") from exc
+        except AuthenticationError:
+            rejected = JSONResponse(
+                status_code=401,
+                content={"detail": "Browser session refresh was rejected."},
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+            _clear_browser_auth_cookies(rejected)
+            return rejected
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=503, detail="The identity provider is temporarily unavailable.") from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=503, detail="The identity provider response is invalid.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Identity validation is not configured.") from exc
+        max_age = (principal.expires_at or 0) - int(datetime.now(UTC).timestamp())
+        if max_age <= 30:
+            rejected = JSONResponse(
+                status_code=401,
+                content={"detail": "The refreshed identity session is expired."},
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+            _clear_browser_auth_cookies(rejected)
+            return rejected
+        response.set_cookie(
             key=CONTROL_PLANE_SESSION_COOKIE,
+            value=access_token,
+            max_age=max_age,
             path="/",
             secure=True,
             httponly=True,
             samesite="strict",
         )
+        if isinstance(new_refresh_token, str):
+            _set_browser_refresh_cookie(
+                response, new_refresh_token, max_age=refresh_max_age
+            )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {"refreshed": True}
+
+    @app.post("/api/v1/auth/logout")
+    def clear_browser_session(request: Request, response: Response) -> Response:
+        require_same_origin(request)
+        _clear_browser_auth_cookies(response)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
         response.status_code = 204
@@ -708,6 +1017,22 @@ def create_control_plane_app(
             ) from exc
         response.headers["Cache-Control"] = "public, max-age=60"
         return keys
+
+    @app.get("/.well-known/runner-session-config.json")
+    def runner_session_configuration(response: Response) -> dict[str, str]:
+        """Publish only the non-secret values needed to configure a runner verifier."""
+        try:
+            signing = SessionSigningConfig.from_env()
+        except SessionTokenConfigurationError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Workspace session signing keys are not configured.",
+            ) from exc
+        response.headers["Cache-Control"] = "public, max-age=60"
+        return {
+            "issuer": signing.issuer,
+            "jwks_path": "/.well-known/runner-session-jwks.json",
+        }
 
     @app.get("/api/v1/me")
     def me(
@@ -874,6 +1199,29 @@ def create_control_plane_app(
     ) -> list[dict[str, object]]:
         return control_store.list_audit_events(
             workspace_id, principal.subject, limit=limit
+        )
+
+    @app.patch("/api/v1/workspaces/{workspace_id}/audit/retention")
+    def update_audit_retention(
+        workspace_id: str,
+        body: AuditRetentionUpdate,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, int]:
+        return control_store.set_audit_retention(
+            workspace_id, principal.subject, body.retention_days
+        )
+
+    @app.get("/api/v1/workspaces/{workspace_id}/audit/storage")
+    def runner_event_storage_report(
+        workspace_id: str,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        response.headers["Cache-Control"] = "no-store"
+        return control_store.runner_event_storage_report(
+            workspace_id, principal.subject
         )
 
     @app.post("/api/v1/workspaces/{workspace_id}/runners", status_code=201)
@@ -1105,6 +1453,27 @@ def create_control_plane_app(
     ) -> dict[str, object]:
         response.headers["Cache-Control"] = "no-store"
         return control_store.record_runner_heartbeat(runner_id, runner_token)
+
+    @app.post("/api/v1/runners/{runner_id}/credential/renew")
+    def renew_runner_credential(
+        runner_id: str,
+        response: Response,
+        runner_token: str = Header(
+            alias="X-Runner-Token", min_length=32, max_length=128
+        ),
+        proposed_token: str = Header(
+            alias="X-Runner-Pending-Token",
+            min_length=32,
+            max_length=128,
+            pattern=r"^[A-Za-z0-9_-]{32,128}$",
+        ),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return control_store.renew_runner_credential(
+            runner_id, runner_token, proposed_token
+        )
 
     @app.post("/api/v1/runners/{runner_id}/events")
     def ingest_runner_events(

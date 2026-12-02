@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 import re
+import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -14,6 +17,7 @@ import httpx
 
 _RUNNER_ID = re.compile(r"^[a-f0-9]{32}$")
 _RUNNER_TOKEN = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_LOGGER = logging.getLogger(__name__)
 
 
 class RunnerHeartbeatConfigurationError(RuntimeError):
@@ -115,6 +119,9 @@ async def heartbeat_once(
     state: dict[str, object],
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    persist_pending_credential: Callable[[str], None] | None = None,
+    promote_pending_credential: Callable[[str], None] | None = None,
+    discard_pending_credential: Callable[[], None] | None = None,
 ) -> None:
     """Send one credential-redacted heartbeat and update non-secret status."""
     state.update(
@@ -123,6 +130,7 @@ async def heartbeat_once(
         last_attempt_at=datetime.now(UTC).isoformat(),
         interval_seconds=config.interval_seconds,
         last_error=None,
+        credential_renewed=False,
     )
     try:
         async with httpx.AsyncClient(
@@ -179,19 +187,173 @@ async def heartbeat_once(
         last_success_at=datetime.now(UTC).isoformat(),
         last_error=None,
     )
+    pending = os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN_PENDING", "").strip()
+    renewal_due = payload.get("credential_renewal_due") is True
+    if renewal_due or pending:
+        if not pending:
+            pending = secrets.token_urlsafe(32)
+            if persist_pending_credential is None:
+                state.update(
+                    status="renewal_required",
+                    last_error="Runner credential renewal needs local secret persistence.",
+                )
+                return
+            try:
+                persist_pending_credential(pending)
+            except Exception:  # noqa: BLE001 - keep the current credential active on disk errors.
+                state.update(
+                    status="renewal_required",
+                    last_error="Runner credential renewal could not be saved locally.",
+                )
+                return
+        if not _RUNNER_TOKEN.fullmatch(pending) or pending == config.token:
+            state.update(
+                status="renewal_required",
+                last_error="The saved pending runner credential is invalid.",
+            )
+            return
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(5.0, connect=2.0),
+                follow_redirects=False,
+                trust_env=False,
+                transport=transport,
+            ) as client:
+                renewed = await client.post(
+                    f"{config.api_url}/api/v1/runners/{config.runner_id}/credential/renew",
+                    headers={
+                        "X-Runner-Token": config.token,
+                        "X-Runner-Pending-Token": pending,
+                    },
+                )
+        except httpx.HTTPError:
+            state.update(
+                status="renewal_pending",
+                last_error="Credential renewal is pending; it will retry safely.",
+            )
+            return
+        if renewed.status_code in {401, 403}:
+            state.update(
+                status="credential_rejected",
+                last_error="The runner credential was rejected; reconnect this runner.",
+            )
+            return
+        if renewed.status_code != 200:
+            state.update(
+                status="renewal_pending",
+                last_error="Credential renewal is pending; it will retry safely.",
+            )
+            return
+        try:
+            renewed_payload = renewed.json()
+            renewed_expiry = renewed_payload.get("expires_at")
+            credential_renewed = renewed_payload.get("credential_renewed")
+            if (
+                renewed_payload.get("runner_id") != config.runner_id
+                or not isinstance(credential_renewed, bool)
+                or not isinstance(renewed_expiry, str)
+                or datetime.fromisoformat(renewed_expiry).tzinfo is None
+            ):
+                raise ValueError
+        except (AttributeError, TypeError, ValueError):
+            state.update(
+                status="renewal_pending",
+                last_error="Credential renewal was not confirmed; it will retry safely.",
+            )
+            return
+        if not credential_renewed:
+            if discard_pending_credential is not None:
+                try:
+                    discard_pending_credential()
+                except Exception:  # noqa: BLE001 - preserve the old credential if local cleanup fails.
+                    state.update(
+                        status="renewal_pending",
+                        last_error="The unused pending credential could not be cleared locally.",
+                    )
+                    return
+            state.update(status="healthy", last_error=None)
+            return
+        if promote_pending_credential is None:
+            state.update(
+                status="renewal_pending",
+                last_error="The renewed credential could not be activated locally.",
+            )
+            return
+        try:
+            promote_pending_credential(pending)
+        except Exception:  # noqa: BLE001 - retry uses the same durable pending token.
+            state.update(
+                status="renewal_pending",
+                last_error="The renewed credential could not be activated locally.",
+            )
+            return
+        state.update(
+            status="healthy",
+            credential_renewed=True,
+            last_error=None,
+        )
 
 
-async def heartbeat_loop(state: dict[str, object]) -> None:
+async def heartbeat_loop(
+    state: dict[str, object],
+    *,
+    refresh_configuration: Callable[[], None] | None = None,
+    claim_periodic_task: Callable[[int], Awaitable[bool]] | None = None,
+    finish_periodic_task: Callable[[int], Awaitable[None]] | None = None,
+    persist_pending_credential: Callable[[str], None] | None = None,
+    promote_pending_credential: Callable[[str], None] | None = None,
+    discard_pending_credential: Callable[[], None] | None = None,
+    persist_status: Callable[[dict[str, object]], Awaitable[None]] | None = None,
+) -> None:
     """Keep running across transient control-plane failures and config changes."""
     while True:
+        persist_status_this_cycle = False
+        owns_heartbeat_cycle = False
         try:
+            if refresh_configuration is not None:
+                refresh_configuration()
             config = RunnerHeartbeatConfig.from_env()
             if config is None:
                 state.update(initial_heartbeat_state())
+                persist_status_this_cycle = True
                 delay = 15
             else:
-                await heartbeat_once(config, state)
-                delay = config.interval_seconds
+                claimed = (
+                    await claim_periodic_task(config.interval_seconds)
+                    if claim_periodic_task is not None
+                    else True
+                )
+                if not claimed:
+                    if state.get("last_success_at") is None:
+                        state.update(
+                            enabled=True,
+                            status="coordinated",
+                            interval_seconds=config.interval_seconds,
+                            last_error=None,
+                        )
+                    delay = min(config.interval_seconds, 15)
+                else:
+                    owns_heartbeat_cycle = True
+                    persist_status_this_cycle = True
+                    try:
+                        renewal_callbacks = {}
+                        if persist_pending_credential is not None:
+                            renewal_callbacks["persist_pending_credential"] = (
+                                persist_pending_credential
+                            )
+                        if promote_pending_credential is not None:
+                            renewal_callbacks["promote_pending_credential"] = (
+                                promote_pending_credential
+                            )
+                        if discard_pending_credential is not None:
+                            renewal_callbacks["discard_pending_credential"] = (
+                                discard_pending_credential
+                            )
+                        await heartbeat_once(config, state, **renewal_callbacks)
+                    finally:
+                        if finish_periodic_task is not None:
+                            await finish_periodic_task(config.interval_seconds)
+                    delay = config.interval_seconds
         except RunnerHeartbeatConfigurationError:
             state.update(
                 enabled=False,
@@ -199,5 +361,19 @@ async def heartbeat_loop(state: dict[str, object]) -> None:
                 interval_seconds=None,
                 last_error="Control-plane runner settings are incomplete or invalid.",
             )
+            persist_status_this_cycle = True
             delay = 15
+        except Exception:  # noqa: BLE001 - keep the heartbeat alive if refresh or transport setup fails.
+            state.update(
+                enabled=True,
+                status="unavailable",
+                last_error="Runner heartbeat configuration is temporarily unavailable.",
+            )
+            persist_status_this_cycle = owns_heartbeat_cycle
+            delay = 15
+        if persist_status is not None and persist_status_this_cycle:
+            try:
+                await persist_status(dict(state))
+            except Exception as exc:  # noqa: BLE001 - durable status must not stop heartbeat retries.
+                _LOGGER.warning("Unable to persist runner heartbeat status (%s)", type(exc).__name__)
         await asyncio.sleep(delay)

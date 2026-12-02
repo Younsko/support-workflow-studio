@@ -3,6 +3,8 @@
 **Status:** Architecture proposal and implementation gate; no encrypted relay is implemented.
 **Scope:** Private ticket, evidence, draft, review, approval, and runner-response payloads. This does not prevent a configured ITSM, knowledge provider, or model provider from receiving the data required for its explicitly configured work.
 
+An experimental direct browser-to-runner encrypted review-envelope path is now integrated; its current P-256/HKDF/AES-GCM composition does not meet the maintained HPKE profile below. It has no relay and has not passed authenticated browser or independent cryptographic review. Keep it experimental and do not treat this architecture proposal as implemented.
+
 ## Security objective
 
 The hosted control plane and any relay may route ciphertext and minimal routing metadata, but must not be able to recover ticket or draft plaintext. The customer runner is an authorized plaintext endpoint because it must read tickets, call configured connectors/models, execute workflows, and enforce approvals. The reviewer's browser is another authorized plaintext endpoint. HTTPS remains mandatory for network transport; application-layer encryption is an additional boundary, not a replacement for TLS.

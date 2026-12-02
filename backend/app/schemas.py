@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _trusted_utc_timestamp(value: object) -> datetime | None:
@@ -46,6 +46,11 @@ class CaseRecord(BaseModel):
     @classmethod
     def require_trusted_source_timestamp(cls, value: object) -> datetime | None:
         return _trusted_utc_timestamp(value)
+
+
+class CasePage(BaseModel):
+    items: list[CaseRecord]
+    next_cursor: str | None = None
 
 
 class StageRecord(BaseModel):
@@ -108,13 +113,16 @@ class WorkflowResult(BaseModel):
     score: float
     rounds: int
     model_calls: int = 0
+    model_input_tokens: int = Field(default=0, ge=0, le=100_000_000)
+    model_output_tokens: int = Field(default=0, ge=0, le=100_000_000)
+    model_usage_unreported_attempts: int = Field(default=0, ge=0, le=40)
     execution_mode: Literal["standard", "synthetic_test"] = "standard"
     revision_count: int = 0
     human_edited: bool = False
     candidate_count: int
     category: str
     urgency: str
-    support_level: Literal["N1", "N2", "N3", "N3+"] = "N1"
+    support_level: Literal["N1", "N2", "N3", "N3+"] | None = "N1"
     support_route_reason: str = ""
     confidence: float
     evidence: list[dict[str, str]]
@@ -136,11 +144,34 @@ class WorkflowResult(BaseModel):
     workflow_version: int | None = None
     workflow_content_hash: str | None = None
     workflow_node_ids: list[str] = Field(default_factory=list)
+    workflow_node_statuses: dict[
+        str, Literal["pending", "running", "completed", "skipped", "failed"]
+    ] = Field(default_factory=dict)
+    approval_required_role: Literal["Owner", "Admin", "Approver"] = "Approver"
+
+    @model_validator(mode="before")
+    @classmethod
+    def mark_legacy_usage_unreported(cls, value: object) -> object:
+        if isinstance(value, dict) and "model_usage_unreported_attempts" not in value:
+            calls = value.get("model_calls", 0)
+            mode = value.get("provider_mode")
+            value = dict(value)
+            value["model_usage_unreported_attempts"] = (
+                min(calls, 40)
+                if mode == "live" and isinstance(calls, int) and not isinstance(calls, bool)
+                else 0
+            )
+        return value
 
     @field_validator("terminal_at", mode="before")
     @classmethod
     def require_trusted_terminal_timestamp(cls, value: object) -> datetime | None:
         return _trusted_utc_timestamp(value)
+
+
+class WorkflowRunPage(BaseModel):
+    items: list[WorkflowResult]
+    next_cursor: str | None = None
 
 
 class RunRequest(BaseModel):
@@ -176,6 +207,13 @@ class IntakeRequest(BaseModel):
     body: str = Field(min_length=15, max_length=4000)
     impact: str = Field(default="Unknown impact", max_length=200)
 
+    @field_validator("title", "requester", "body", "impact", mode="before")
+    @classmethod
+    def trim_intake_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
 
 class WorkspaceMetrics(BaseModel):
     open_cases: int
@@ -183,6 +221,9 @@ class WorkspaceMetrics(BaseModel):
     workflow_runs: int
     live_model_runs: int
     live_model_calls: int = 0
+    live_model_input_tokens: int = 0
+    live_model_output_tokens: int = 0
+    live_model_usage_unreported_attempts: int = 0
     drafts_passing_gate: int
     reviewer_approved_runs: int
     reviewer_edited_runs: int

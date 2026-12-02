@@ -288,12 +288,10 @@ def validate_workflow(definition: WorkflowDefinition) -> list[WorkflowIssue]:
     if conditional_connections:
         conditions = [connection.condition for connection in conditional_connections]
         sources = {connection.source for connection in conditional_connections}
-        targets = [connection.target for connection in conditional_connections]
         if (
             len(sources) != 1
             or len(set(conditions)) != len(SUPPORT_LEVEL_CONDITIONS)
             or set(conditions) != SUPPORT_LEVEL_CONDITIONS
-            or len(set(targets)) != len(SUPPORT_LEVEL_CONDITIONS)
             or any(
                 connection.source not in by_id
                 or connection.target not in by_id
@@ -335,7 +333,37 @@ def validate_workflow(definition: WorkflowDefinition) -> list[WorkflowIssue]:
     approval_ids = {
         node.id for node in by_id.values() if node.type == "review.human_approval"
     }
+    verifier_ids = {node.id for node in by_id.values() if node.type == "review.verify"}
     publish_ids = {node.id for node in by_id.values() if node.type == "itsm.publish"}
+    if len(approval_ids) > 1:
+        issues.append(
+            WorkflowIssue(
+                "multiple_human_approval_nodes",
+                "A workflow may define only one human approval checkpoint.",
+            )
+        )
+    if len(publish_ids) > 1:
+        issues.append(
+            WorkflowIssue(
+                "multiple_publish_nodes",
+                "A workflow may define only one external publication checkpoint.",
+            )
+        )
+    if approval_ids and trigger is not None:
+        graph_without_verifier = {
+            node_id: {target for target in targets if target not in verifier_ids}
+            for node_id, targets in adjacency.items()
+            if node_id not in verifier_ids
+        }
+        reachable_without_verifier = _reachable(trigger.id, graph_without_verifier)
+        for approval_id in sorted(approval_ids & reachable_without_verifier):
+            issues.append(
+                WorkflowIssue(
+                    "verifier_bypass",
+                    "Every route to human approval must first pass through an independent verifier.",
+                    node_id=approval_id,
+                )
+            )
     if publish_ids and trigger is not None:
         safe_graph = {
             node_id: {target for target in targets if target not in approval_ids}

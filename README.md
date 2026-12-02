@@ -8,6 +8,7 @@ From incoming requests to evidence-based drafts, with a human decision before an
   &nbsp; · &nbsp; <a href="#demo">Demo</a>
   &nbsp; · &nbsp; <a href="#quick-start">Quick start</a>
   &nbsp; · &nbsp; <a href="docs/architecture.md">Architecture</a>
+  &nbsp; · &nbsp; <a href="docs/api-v1.md">Runner API</a>
   &nbsp; · &nbsp; <a href="LICENSE">MIT license</a>
 </p>
 
@@ -43,23 +44,23 @@ flowchart LR
 
 The runtime prepares a draft from a ticket and available knowledge. Deterministic checks, an independent verifier, and specialist review lanes assess the response. A person can approve, edit, or reject it. Publishing to Jira Service Management is a separate action and rechecks the ticket state before writing.
 
-The canvas can save and publish immutable workflow versions. Today, only the constrained linear starter flow is executable. Run it against Jira after matching the Jira, knowledge, and model connections to the local configuration; unsupported graphs are rejected before external work begins. A separate synthetic test run exercises the published starter flow against local fictional ticket data, bundled knowledge, and the deterministic Demo provider without contacting external services.
+The canvas can preserve and edit connections between registered workflow steps, then save and publish immutable workflow versions. Today, the constrained linear starter flow and fixed N1/N2/N3/N3+ support route are executable. Run them against Jira after matching the Jira, knowledge, and model connections to the local configuration; other saved graph drafts are rejected before external work begins. A synthetic test run uses fictional ticket data and bundled knowledge. Demo mode makes no external calls; if a live model is selected, the test can call only that primary model with synthetic content, uses one candidate, and remains subject to provider consent and usage limits. It never contacts an ITSM or remote knowledge source and cannot publish an external reply.
 
 ## What the prototype includes
 
 - **Visual canvas:** configurable steps, node palette, inspector, validation, version history, and draft creation from a published version.
 - **Bounded execution:** strict compilation of the starter flow, configuration and fingerprint checks, immutable version binding, local idempotency keys, and persisted stage timing for published runs.
-- **Safe first run:** publish the starter flow and test it with a local synthetic ticket before connecting Jira or a knowledge service. The test mode is pinned to bundled knowledge and the Demo provider; it cannot request a model council or publish an external reply.
+- **Safe first run:** publish the starter flow and test it with a local synthetic ticket before connecting Jira or a knowledge service. The test uses bundled knowledge and either the Demo provider or the configured primary model (with explicit provider consent); it cannot request a model council, contact an ITSM or remote knowledge source, or publish an external reply.
 - **Support orchestration:** level-one through level-three-plus triage, specialist investigation lanes, an architect/critic/revision loop with a quality threshold, independent verification, and evidence references.
 - **Knowledge sources:** an operator-approved local folder or read-only, scope-limited Confluence search with explicit consent.
-- **Model providers:** deterministic demo mode, local Ollama, Ollama Cloud through its compatible API, and compatible OpenAI or Anthropic APIs, configured locally with destination-scoped credentials and explicit external-inference consent.
+- **Model providers:** deterministic demo mode, local Ollama, Ollama Cloud through its compatible API, and compatible OpenAI or Anthropic APIs. Optional Council and Judge profiles use separate destination-scoped credentials; Setup can check provider availability without sending a prompt or ticket. Ticket inference requires separate consent, and credentials stay on the runner.
 - **Human control:** approve, edit, or reject a draft; re-review edits; and publish to Jira in a separate step. Low-quality drafts are blocked, and uncertain write outcomes are not retried automatically.
 - **Retention governance preview:** Owners and admins can save a workspace-scoped, versioned retention proposal and review its metadata-only change history. Enforcement remains disabled; no ticket or run data is deleted or scheduled for deletion.
 - **Bilingual application UI:** English and French translations for the application, setup, and workflow canvas.
 
 ## Quick start
 
-The demo uses synthetic tickets and a synthetic knowledge base. Python 3.11+ and Node.js 20+ are required.
+The demo uses synthetic tickets and a synthetic knowledge base. Python 3.11+ and Node.js 22.6+ are required. The frontend test runner uses Node's built-in TypeScript stripping, so Node 20 is not supported.
 
 ```sh
 git clone https://github.com/Younsko/support-workflow-studio.git
@@ -86,21 +87,50 @@ If you intentionally configure a test connector or model in **Setup**, restart w
 
 To test the published canvas path without external connections, keep the Demo provider selected, open **Workflows**, validate and publish the starter flow, then choose **Test with sample**. The synthetic run appears in the inbox for human review. After approval, a separate **Simulate publication** action records that final step in the run history; it never writes to Jira, ServiceNow, or another ITSM.
 
-For a local container preview, see the [self-hosted Compose guide](docs/self-hosted-container.md). It binds to loopback and keeps workflow state in a named local volume. An optional Compose overlay can use a separate PostgreSQL volume for a fresh single-host runner; it is not multi-tenant SaaS and does not migrate existing SQLite ticket/run data.
+For a local container deployment, see the [self-hosted Compose guide](docs/self-hosted-container.md). The optional overlays run a fresh runner and a separate team control plane with isolated PostgreSQL databases, loopback-only ports, and read-only mounted signing/audit keys. This is a one-host self-managed setup, not the hosted SaaS service or a large-scale deployment; it does not migrate existing SQLite ticket/run data.
 
 To connect Jira Service Management or a knowledge source, start with the [connector setup guide](docs/connector-setup.md). Keys stay on the local machine in the Git-ignored `.env` file. External model use requires explicit consent to send the data required by the selected provider.
 
 The model setup screen can check a saved provider/model through a read-only catalog request. That check sends no ticket or prompt and does not run inference.
 
+Setup also provides a hard maximum size for prompt content sent in each live model request (UTF-8 bytes, default 65,536; configurable from 4,096 to 524,288). The runner rejects oversized requests before contacting the provider. This bounds accidental oversized payloads; byte size is not an exact token count or cost estimate.
+
 ## Design and motion
 
 The application is built with React, TypeScript, and CSS. The visual direction was guided by the **Impeccable** design plugin, with the implementation kept in the project’s own components and styles. The workflow film was composed in code with **OpenMotion** and its Decision Tree template. Its editable source project is included; the user-supplied music track is not part of the source archive.
+
+## Readiness checklist
+
+### Implemented in the prototype
+
+- [x] Run a published support workflow from ticket intake through triage, knowledge retrieval, agent review, verification, and human approval.
+- [x] Keep external Jira publication as a separate human-triggered action, with stale-ticket and duplicate-write checks.
+- [x] Configure Jira Service Management, approved knowledge sources, and Demo, Ollama, Ollama Cloud, OpenAI-compatible, or Anthropic model providers.
+- [x] Provide the workflow canvas, English/French UI, workspace and runner control-plane foundations, role checks, and durable SQLite/Postgres store adapters.
+- [x] Build the frontend from a clean CI environment and smoke-test the packaged runner and control-plane UI/assets; an interactive customer browser and identity-provider session still need a configured deployment.
+- [x] Fence published-run claims, final run saves, and execution checkpoints against a content-purge tombstone in both store implementations. This is a safety prerequisite; it does **not** enable content deletion.
+- [x] Create workspace-scoped indexes only after legacy migration 4 adds the required columns. Node 24 Web Crypto compatibility and role/handoff test corrections are also in place.
+
+### Required before a real-team pilot
+
+- [ ] Exercise the complete sign-in and runner handoff in an authenticated browser against a configured non-production identity provider and deployed runner.
+- [ ] Exercise private browser review, Jira, Confluence, and model inference against configured non-production services.
+- [x] Run Postgres migrations, workspace-isolation checks, cross-worker races, and restart-recovery checks against an ephemeral PostgreSQL 17 service in GitHub Actions; a customer-operated deployment and live-tenant path remain unverified.
+- [ ] Complete safe ticket/run deletion across active work, caches, audit references, and recovery state; content retention remains **preview-only**.
+- [ ] Finish hosted routing across runner installations and verify multi-workspace isolation in the deployed request path.
+
+### Required before production SaaS claims
+
+- [ ] Complete backup/restore drills, retention and incident procedures, operational metrics, and capacity/load measurements.
+- [ ] Verify the production identity-provider and browser path, define availability and recovery targets, and review the threat model against the deployed architecture.
+
+Local verification on 2 December 2026: backend **811 passed, 127 skipped, 2 upstream deprecation warnings**; Ruff passed. PostgreSQL cases are skipped locally because no test database is configured. [GitHub Actions run 46914196545](https://github.com/Younsko/support-workflow-studio/actions/runs/46914196545) passed **938 backend tests** on PostgreSQL 17, all **71 frontend unit tests**, Python lint/compile, TypeScript, English/French parity checks, frontend build, runner and control-plane container smoke tests, PostgreSQL restart persistence, a two-runner concurrency and recovery smoke test, and the control-plane health/auth-boundary smoke check. The two-runner test completed 32 synthetic runs at a measured 9.43 runs/second in that CI environment; this is a narrow test result, not a capacity or production claim. These checks do not prove live customer connector behavior, a real identity-provider flow, backup restoration, or production readiness.
 
 ## Architecture and current limits
 
 Workflow definitions, the support runtime, ITSM adapters, model providers, and the metadata-only control plane are separate parts of the system. Demo records are synthetic. The support application remains a local, single-operator prototype by default, with workflow and run state in SQLite. Its experimental opt-in OIDC flow exchanges the organization sign-in for a short-lived workspace/runner token, enforces a route role matrix, and rechecks current membership, role, and runner status with the control plane on each protected request. Approval/publication audit events record an HMAC-pseudonymous actor ID and role. SQLite and Postgres runtime and workflow-registry rows now carry workspace scope, and scoped store instances isolate reads and writes in shared-database tests; the support runner UI still selects one configured workspace/runner per installation. The separate control-plane console has a workspace selector, but there is no unified hosted router across runner installations. Control-plane outages fail closed on protected routes; request latency and capacity for these checks have not been measured. Jira publication performs an additional authorization recheck immediately before the external write. The standalone control-plane console and API manage workspace membership and runner metadata in a separate database. See the [control-plane foundation notes](docs/control-plane-foundation.md) for setup and the opt-in limits.
 
-This project does not yet claim production SaaS or large-scale readiness. SQLite is the default store; an opt-in Postgres runner database stores runtime state and versioned workflow definitions with workspace-scoped rows. Shared-database isolation is covered by synthetic store tests, but Postgres migrations and concurrency were not run against a live service in this worktree. The Compose package is a local installation preview, not a hosted team service. The enrolled runner can deliver allowlisted workflow lifecycle metadata through a durable at-least-once outbox to the separate control-plane audit view; ticket text, drafts, evidence, and credentials are excluded. Owners and admins can manually rotate runner credentials with a bounded 15-minute overlap; automatic renewal is not implemented. Remaining work includes multi-workspace app routing, distributed API coordination, private data paths, observability, tested backups and restore drills, configured identity-provider and runner deployment tests, and measured load capacity. Per-request authorization adds a control-plane round trip to each protected API operation and is not load-tested. Published-run checkpoints can restore a pending review packet without repeating model calls; human approval and external publication remain separate. Jira publication performs an additional authorization recheck immediately before the external write. The [private browser-to-runner channel design](docs/private-data-channel-design.md) describes its security and key-management gates; the channel itself is not implemented. See the [SaaS readiness plan](docs/saas-readiness.md), [operations and recovery draft](docs/operations-recovery.md), and [threat model](docs/threat-model.md) for details.
+This project does not yet claim production SaaS or large-scale readiness. SQLite is the default store; an opt-in Postgres runner database stores runtime state and versioned workflow definitions with workspace-scoped rows. Shared-database isolation is covered by synthetic store tests, but Postgres migrations and concurrency were not run against a live service in this worktree. The Compose package is a local installation preview, not a hosted team service. The enrolled runner can deliver allowlisted workflow lifecycle metadata through a durable at-least-once outbox to the separate control-plane audit view; ticket text, drafts, evidence, and credentials are excluded. Owners and admins can manually rotate runner credentials with a bounded 15-minute overlap. Locally managed runners automatically renew enrollment and rotate credentials during the final 30 days, using a durably staged token and idempotent retry; deployment-injected credentials remain deployment-managed. Remaining work includes multi-workspace app routing, distributed API coordination, complete private data paths, observability, tested backups and restore drills, configured identity-provider and runner deployment tests, and measured load capacity. Per-request authorization adds a control-plane round trip to each protected API operation and is not load-tested. Published-run checkpoints can restore a pending review packet without repeating model calls; human approval and external publication remain separate. Jira publication performs an additional authorization recheck immediately before the external write. The support UI now retrieves ticket details and run review content in signed, short-lived encrypted envelopes, decrypts them on an approved browser device, and keeps those values out of ordinary remote case/run responses. This direct runner-to-browser path has not passed authenticated-browser or live-tenant validation; runner databases are not encrypted at rest, and a hosted relay is not implemented. See the [private browser-to-runner channel design](docs/private-data-channel-design.md), [SaaS readiness plan](docs/saas-readiness.md), [operations and recovery draft](docs/operations-recovery.md), and [threat model](docs/threat-model.md) for limits and gates.
 
 ## Development
 

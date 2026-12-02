@@ -246,6 +246,12 @@ h1 { font-family: 'Newsreader', Georgia, serif; font-size: 30px; line-height: 1;
 .run-timeline-mark.decision { border-color: #6e946d; background: #e8f1e4; }
 .run-timeline-mark.publish { border-color: #b8945d; background: #fbf2df; }
 .run-timeline-mark.model { border-color: #7790a7; background: #edf3f7; }
+.run-timeline-mark.node { border-color: #70849a; background: #eef2f6; }
+.run-timeline-item.node.completed .run-timeline-mark.node { border-color: #6e946d; background: #e8f1e4; }
+.run-timeline-item.node.skipped .run-timeline-mark.node { border-color: #a4aaa5; background: #f0f1ed; }
+.run-timeline-item.node.failed .run-timeline-mark.node { border-color: #a85f52; background: #faece8; }
+.run-timeline-item.node.pending .run-timeline-mark.node { border-color: #b8945d; background: #fbf2df; }
+.run-timeline-item.node.running .run-timeline-mark.node { border-color: #7790a7; background: #edf3f7; }
 .run-timeline-copy { display: grid; gap: 4px; min-width: 0; }
 .run-timeline-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px; }
 .run-timeline-title b { color: #385443; font-size: 11px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
@@ -353,6 +359,32 @@ h1 { font-family: 'Newsreader', Georgia, serif; font-size: 30px; line-height: 1;
 .intake-modal > label { display: grid; gap: 5px; margin-top: 11px; color: #5b715f; font-size: 9px; font-weight: 600; }
 .intake-modal input, .intake-modal textarea { border: 1px solid #e3e7dd; background: #fffefa; border-radius: 6px; padding: 9px; color: #355345; font-size: 10px; font-weight: 400; }
 .intake-modal textarea { min-height: 90px; resize: vertical; }
+.trusted-device-backdrop { z-index: 20; }
+.trusted-device-modal { width: min(760px, 100%); max-height: min(820px, 92vh); overflow: auto; padding: 24px; border: 1px solid #e2e8dd; border-radius: 14px; background: #fffefa; box-shadow: 0 22px 72px rgba(7, 30, 21, .26); }
+.trusted-device-intro { margin: 0 0 18px; color: #748177; font-size: 12px; line-height: 1.55; }
+.trusted-device-caveat { margin: -8px 0 18px; padding: 10px 12px; border: 1px solid #e8d4a9; border-radius: 8px; color: #70582e; background: #fbf5e8; font-size: 11px; line-height: 1.5; }
+.trusted-device-list { display: grid; gap: 8px; max-height: 390px; overflow: auto; }
+.trusted-device-empty { margin: 0; padding: 24px 16px; border: 1px dashed #dbe3d7; border-radius: 9px; color: #7d8b80; text-align: center; font-size: 12px; }
+.trusted-device-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto auto; align-items: center; gap: 11px; padding: 11px 12px; border: 1px solid #e7ebe3; border-radius: 9px; background: #fff; }
+.trusted-device-mark { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: #617664; background: #f0f3ec; }
+.trusted-device-mark.approved { color: #2f7449; background: #eaf4e9; }
+.trusted-device-mark.pending { color: #906839; background: #f7f0df; }
+.trusted-device-copy { min-width: 0; display: grid; gap: 4px; }
+.trusted-device-copy b { color: #30483a; font-size: 11px; }
+.trusted-device-copy small { overflow-wrap: anywhere; color: #89948c; font-size: 9px; }
+.trusted-device-status { padding: 4px 8px; border-radius: 99px; color: #68746b; background: #f1f3ef; font-size: 9px; font-weight: 700; text-transform: capitalize; }
+.trusted-device-status.approved { color: #32734a; background: #edf6ec; }
+.trusted-device-status.pending { color: #8f6936; background: #faf3e4; }
+.trusted-device-status.revoked { color: #895148; background: #f7eeeb; }
+.trusted-device-revoke { display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid #eadbd7; border-radius: 7px; color: #9b5b50; background: #fff; cursor: pointer; }
+.trusted-device-revoke:disabled { opacity: .55; cursor: wait; }
+.trusted-device-actions { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-top: 18px; padding-top: 16px; border-top: 1px solid #edf0e9; }
+.trusted-device-actions > label { display: grid; min-width: min(340px, 100%); gap: 6px; color: #627264; font-size: 10px; font-weight: 650; }
+.trusted-device-actions input { border: 1px solid #dfe6dc; border-radius: 7px; padding: 9px 10px; color: #2f4837; background: #fff; font: inherit; }
+.trusted-device-footnote { margin: 14px 0 0; color: #89948c; font-size: 9px; line-height: 1.55; }
+.trusted-device-spinner { animation: trusted-device-spin 1s linear infinite; }
+@keyframes trusted-device-spin { to { transform: rotate(360deg); } }
+@media (max-width: 600px) { .trusted-device-modal { padding: 18px; } .trusted-device-row { grid-template-columns: 30px minmax(0, 1fr) auto; } .trusted-device-row .approve-button { grid-column: 2 / -1; justify-self: start; } .trusted-device-revoke { grid-column: 3; grid-row: 1; } .trusted-device-actions { align-items: stretch; flex-direction: column; } .trusted-device-actions > label { min-width: 0; } }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 
 @media (min-width: 1500px) { .content-wrap { padding-left: 44px; padding-right: 44px; } .workbench { grid-template-columns: 290px minmax(0, 1fr); } }
@@ -417,6 +449,10 @@ h1 { font-family: 'Newsreader', Georgia, serif; font-size: 30px; line-height: 1;
 .setup-manifest-help small { color: #526a74; }
 .setup-manifest-help pre { overflow-x: auto; margin: 0 10px 10px; padding: 11px; border-radius: 5px; background: #0a3323; color: #f7f4d5; font: 10px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .setup-card h4 { color: var(--forest); font-size: 12px; margin: 16px 0 8px; }
+.setup-secondary-profile { margin: 12px 0; padding: 12px; border: 1px solid #e8ebe2; border-radius: 8px; background: #fbfcf8; }
+.setup-secondary-profile h4 { margin-top: 0; }
+.setup-secondary-profile .setup-two { gap: 10px; }
+.setup-secondary-profile .setup-manual-toggle { margin-top: 8px; }
 .setup-checkbox { display: flex !important; grid-template-columns: auto 1fr; align-items: flex-start; gap: 8px !important; line-height: 1.45; }
 .setup-checkbox input { margin: 1px 0 0; accent-color: #547052; }
 .setup-notice { display: flex; align-items: flex-start; gap: 8px; padding: 10px 11px; border: 1px solid #e4ebdd; border-radius: 7px; background: #f5f8f1; color: #62735f; font-size: 10px; line-height: 1.45; }

@@ -12,6 +12,7 @@ from app.control_plane.session_tokens import (
     SessionSigningConfig,
     SessionTokenConfigurationError,
     SessionTokenInvalid,
+    _session_signing_private_key_pem,
     _validate_session_lifetime,
     issue_workspace_session,
     verify_workspace_session,
@@ -22,6 +23,47 @@ from app.control_plane.session_tokens import (
 def _base64url_integer(value: int) -> str:
     raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def test_session_signing_key_can_come_from_bounded_secret_file(
+    monkeypatch, tmp_path
+) -> None:
+    secret_file = tmp_path / "runner-session-signing-key.pem"
+    secret_file.write_text("\nprivate key material\n", encoding="utf-8")
+    monkeypatch.setenv("CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM", "")
+    monkeypatch.setenv(
+        "CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM_FILE", str(secret_file)
+    )
+
+    assert _session_signing_private_key_pem() == "private key material"
+
+
+def test_session_signing_key_rejects_conflicting_secret_sources(monkeypatch, tmp_path) -> None:
+    secret_file = tmp_path / "runner-session-signing-key.pem"
+    secret_file.write_text("private key material", encoding="utf-8")
+    monkeypatch.setenv("CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM", "inline secret")
+    monkeypatch.setenv(
+        "CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM_FILE", str(secret_file)
+    )
+
+    with pytest.raises(SessionTokenConfigurationError, match="source is invalid") as error:
+        _session_signing_private_key_pem()
+    assert "inline secret" not in str(error.value)
+    assert str(secret_file) not in str(error.value)
+
+
+def test_session_signing_key_rejects_unreadable_secret_file_without_disclosing_path(
+    monkeypatch, tmp_path
+) -> None:
+    secret_file = tmp_path / "missing-signing-key.pem"
+    monkeypatch.setenv("CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM", "")
+    monkeypatch.setenv(
+        "CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM_FILE", str(secret_file)
+    )
+
+    with pytest.raises(SessionTokenConfigurationError, match="source is invalid") as error:
+        _session_signing_private_key_pem()
+    assert str(secret_file) not in str(error.value)
 
 
 @pytest.mark.parametrize(

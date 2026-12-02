@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import ts from 'typescript'
-
-const source = readFileSync(new URL('../src/control-plane/runnerContinuation.ts', import.meta.url), 'utf8')
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText
-const module = { exports: {} }
-new Function('module', 'exports', compiled)(module, module.exports)
-const { buildRunnerPortalUrl, parseRunnerContinuation } = module.exports
+import { buildRunnerPortalUrl, parseRunnerContinuation } from '../src/control-plane/runnerContinuation.ts'
 
 test('the runner sign-in link carries only a validated workspace and runner selection', () => {
   const url = new URL(buildRunnerPortalUrl('https://control.example', 'workspace_1', 'runner-1'))

@@ -4,8 +4,10 @@ import {
   MailPlus, RefreshCw, ShieldCheck, UserRoundPlus, Users, X,
 } from 'lucide-react'
 import { canManageRunner, hasRecentHeartbeat, runnerAppAccess, selectSetupRunner, selectableRunnersForRole } from './runnerSelection'
-import { summarizeRunnerActivity } from './activitySummary'
+import { summarizeRunnerActivity } from './activitySummary.mjs'
 import { parseRunnerContinuation, type RunnerContinuation } from './runnerContinuation'
+import { fetchWithBrowserSessionRefresh } from './sessionRefresh.mjs'
+import { addOidcAudienceParameter } from './oidcAudienceParameter.mjs'
 import {
   RUNNER_HANDOFF_CREDENTIAL,
   validRunnerHandoffReadyMessage,
@@ -19,9 +21,10 @@ type Workspace = { id: string; name: string; slug: string; role: Role; created_a
 type Member = { subject: string; audit_subject_id: string; email: string; role: Role; created_at: string }
 type Invitation = { id: string; email: string; role: Role; expires_at: string; accepted_at: string | null; revoked_at: string | null }
 type Runner = { id: string; name: string; created_by: string; created_at: string; expires_at: string; last_heartbeat_at: string | null; revoked_at: string | null; app_url: string | null }
-type AuditEvent = { id: string; actor_subject: string; event_type: string; target_type: string; target_id: string; occurred_at: string; source?: 'control_plane' | 'runner'; outcome?: string | null }
+type AuditEvent = { id: string; actor_subject: string; event_type: string; target_type: string; target_id: string; occurred_at: string; source?: 'control_plane' | 'runner'; outcome?: string | null; model_calls_delta?: number | null }
+type AuditStorageReport = { scope: 'workspace_audit_metadata'; payloads_included: false; retention_policy: 'workspace_days'; retention_days: number; row_count: number; oldest_received_at: string | null; newest_received_at: string | null; by_event_type: { event_type: string; row_count: number; oldest_received_at: string | null; newest_received_at: string | null }[]; control_plane: { row_count: number; oldest_occurred_at: string | null; newest_occurred_at: string | null; by_event_type: { event_type: string; row_count: number; oldest_occurred_at: string | null; newest_occurred_at: string | null }[] } }
 type Identity = { subject: string; email: string; workspaces: Workspace[] }
-type AuthConfig = { configured: boolean; issuer: string | null; client_id: string | null; audience: string | null; redirect_uri: string | null }
+type AuthConfig = { configured: boolean; issuer: string | null; client_id: string | null; audience: string | null; audience_parameter: 'audience' | 'resource' | 'none' | null; redirect_uri: string | null }
 type OneTimeCredential = { title: string; id: string; token: string; expiresAt: string; overlapUntil?: string; kind: 'invitation' | 'runner' | 'runner-rotation' }
 type PendingInvitation = { id: string; token: string }
 type Section = 'members' | 'invitations' | 'runners' | 'audit'
@@ -41,7 +44,7 @@ const copy = {
     inviteSent: (email: string) => `Invitation sent to ${email}.`,
     pending: 'Pending', accepted: 'Accepted', revoked: 'Revoked', expired: 'Expired', expires: 'Expires', created: 'Created', heartbeat: 'Last heartbeat', never: 'Never', revoke: 'Revoke', remove: 'Remove', changeRole: 'Change role',
     registerRunner: 'Register a runner', runnerName: 'Runner name', runnerPlaceholder: 'e.g. EU support runner', register: 'Create registration', rotateRunner: 'Rotate credential', confirmRotateRunner: 'Create a replacement runner credential? The current token will remain valid for up to 15 minutes so you can update the runner setup.', runnerRotationCopy: (expiresAt: string) => `This replacement token is shown once. Update Runner connection in the support app Setup by ${expiresAt}; the previous token stops working then. Deliver it through your approved secure channel.`, status: 'Status', active: 'Active', offline: 'No heartbeat yet',
-    runnerSetupTitle: 'Registration is only the identity step', runnerSetupCopy: 'Deploy the support runner on a customer-controlled host. These values bind that deployment to this workspace and runner; they are not a complete deployment configuration.', runnerTeamTitle: 'Open your support workspace', runnerTeamCopy: 'Choose an online runner to access the support app. Your workspace role controls which actions are available there.', runnerAppMissingForMember: 'No support app URL is registered for this runner. Ask an Owner or Admin to configure it.', runnerMemberRunnerUnavailable: 'No online runner with a support app is available. Ask an Owner or Admin to check its heartbeat and app URL.', runnerSetupSelect: 'Runner identity', runnerTeamSelect: 'Available support runner', runnerSetupCopyButton: 'Copy identity values', runnerSetupCopied: 'Copied', runnerSetupMissing: 'Create a runner registration to get its identity values.', runnerSetupUnavailable: 'No usable runner registration is available. Register a new runner before copying setup values.', runnerSetupAuthNote: 'Complete the OIDC issuer, signing keys, JWKS, allowed hosts, and browser origins in the runner deployment configuration.', runnerSetupTokenNote: 'The one-time enrollment token is shown only after registration. Paste it into Runner connection in the support app Setup. Keep it in an approved secret store; never commit it.', runnerSetupHeartbeatNote: 'A recent heartbeat confirms the runner can reach this control plane. A new deployment stays offline until its heartbeat is accepted.',
+    runnerSetupTitle: 'Connect a support runner', runnerSetupCopy: 'Generate the full authentication configuration for this runner. The random audit key is created in this browser and is not stored in the control plane.', runnerTeamTitle: 'Open your support workspace', runnerTeamCopy: 'Choose an online runner to access the support app. Your workspace role controls which actions are available there.', runnerAppMissingForMember: 'No support app URL is registered for this runner. Ask an Owner or Admin to configure it.', runnerMemberRunnerUnavailable: 'No online runner with a support app is available. Ask an Owner or Admin to check its heartbeat and app URL.', runnerSetupSelect: 'Runner identity', runnerTeamSelect: 'Available support runner', runnerSetupCopyButton: 'Generate and copy runner config', runnerSetupCopied: 'Copied', runnerSetupMissing: 'Create a runner registration to get its identity values.', runnerSetupUnavailable: 'No usable runner registration is available. Register a new runner before copying setup values.', runnerSetupAuthNote: 'The generated values include the control-plane issuer and JWKS URL, runner host and origin allowlists, and a random audit key. Keep that key unchanged in the runner environment or audit actor IDs will change. Add the separate one-time enrollment token in Runner connection after deployment.', runnerSetupTokenNote: 'The one-time enrollment token is shown only after registration. Paste it into Runner connection in the support app Setup. Keep it in an approved secret store; never commit it.', runnerSetupHeartbeatNote: 'A recent heartbeat confirms the runner can reach this control plane. A new deployment stays offline until its heartbeat is accepted.',
     runnerAppUrl: 'Support app URL', runnerAppUrlHelp: 'HTTPS URL of this runner’s support app. HTTP is accepted only for localhost development. Query strings and fragments are not allowed.', runnerAppUrlPlaceholder: 'https://support.example.com', saveRunnerAppUrl: 'Save URL', openRunnerApp: 'Open setup & readiness', openSupportApp: 'Open support workspace', runnerAppUrlSaved: 'Runner app URL saved.',
     runnerHandoffNote: 'Opening the app creates a single-use, short-lived handoff code for this runner. The runner exchanges it directly with the control plane; your organization sign-in token stays in an HttpOnly control-plane cookie, and ticket content stays on the runner.',
     runnerLaunchUnavailable: 'Choose an online support runner before opening it.', runnerLaunchSignInAgain: 'Your sign-in cannot be handed off safely. Sign in again, then retry.', runnerLaunchPopupBlocked: 'Allow the support workspace popup, then retry.', runnerLaunchTimedOut: 'The support runner did not complete the secure sign-in handoff. Check that its deployment is current and try again.', runnerLaunchFailed: 'The support runner could not be opened.', runnerLaunchOpened: 'The support workspace opened with your current sign-in.',
@@ -51,7 +54,7 @@ const copy = {
     noAccess: 'You do not have access to this workspace.', noPermission: 'Your role cannot perform this action.', requestFailed: 'The request could not be completed.', requestValidationFailed: 'Request validation failed. Check the required fields and try again.',
     rateLimited: (seconds: number) => `Too many setup actions. Try again in ${seconds} seconds.`,
     confirmRemove: 'Remove this member from the workspace?', confirmRevokeRunner: 'Revoke this runner credential? Its heartbeat will stop being accepted immediately.', confirmRevokeInvite: 'Revoke this invitation?',
-    locale: 'Language', oneTime: 'Shown once', activeWorkspace: 'Active workspace', emptyWorkspace: 'Create a workspace to start inviting your team.', ownerAdmin: 'Only Owners and Admins can manage membership and runners.', runnerExpiry: 'Runner credentials expire within 90 days.', auditHelp: 'Workspace changes and support-run metadata. Ticket content is not recorded here.', recentRunActivity: 'Recent run activity', recentRunActivityHelp: 'Counts from the latest 100 workspace audit events. Run content is not included.', decisions: 'Human decisions', decisionBreakdown: (approved: number, edited: number, rejected: number) => `${approved} approved · ${edited} edited · ${rejected} rejected`, confirmedReplies: 'Confirmed replies', uncertainReplies: 'Uncertain replies', failedReplies: 'Failed replies', simulatedReplies: 'Simulated replies',
+    locale: 'Language', oneTime: 'Shown once', activeWorkspace: 'Active workspace', emptyWorkspace: 'Create a workspace to start inviting your team.', ownerAdmin: 'Only Owners and Admins can manage membership and runners.', runnerExpiry: 'Runner credentials expire within 90 days.', auditHelp: 'Workspace changes and support-run metadata. Ticket content is not recorded here.', recentRunActivity: 'Recent run activity', recentRunActivityHelp: 'Counts from the latest 100 workspace audit events. Run content is not included.', auditStorage: 'Audit metadata storage', auditStorageHelp: 'Control-plane and runner audit metadata is removed according to the workspace retention period shown below. This report shows counts and dates only; it never returns event payloads or ticket identifiers.', auditRows: 'Stored runner events', auditControlRows: 'Stored workspace events', auditOldest: 'Oldest received', auditNewest: 'Newest received', auditTypes: 'Runner event categories', auditControlTypes: 'Workspace event categories', decisions: 'Human decisions', decisionBreakdown: (approved: number, edited: number, rejected: number) => `${approved} approved · ${edited} edited · ${rejected} rejected`, confirmedReplies: 'Confirmed replies', uncertainReplies: 'Uncertain replies', failedReplies: 'Failed replies', simulatedReplies: 'Simulated replies', modelRequestAttempts: 'Model request attempts', modelRequestAttemptsHelp: 'Provider request attempts reported by the runner. This is not a billing or cost estimate.',
   },
   fr: {
     brand: 'Support Workflow Studio', title: 'Accès à l’espace', subtitle: 'Gérez votre équipe et les enregistrements de runners.',
@@ -64,7 +67,7 @@ const copy = {
     inviteSent: (email: string) => `Invitation envoyée à ${email}.`,
     pending: 'En attente', accepted: 'Acceptée', revoked: 'Révoquée', expired: 'Expirée', expires: 'Expire le', created: 'Création', heartbeat: 'Dernier heartbeat', never: 'Jamais', revoke: 'Révoquer', remove: 'Retirer', changeRole: 'Modifier le rôle',
     registerRunner: 'Enregistrer un runner', runnerName: 'Nom du runner', runnerPlaceholder: 'ex. Runner support EU', register: 'Créer l’enregistrement', rotateRunner: 'Renouveler l’identifiant', confirmRotateRunner: 'Créer un nouvel identifiant runner ? L’actuel restera valide jusqu’à 15 minutes pour te laisser mettre à jour la configuration du runner.', runnerRotationCopy: (expiresAt: string) => `Ce nouvel identifiant ne s’affiche qu’une fois. Mets à jour « Connexion du runner » dans la configuration de l’application support avant le ${expiresAt} ; l’ancien jeton cessera alors de fonctionner. Transmets-le par un canal sécurisé approuvé.`, status: 'État', active: 'Actif', offline: 'Aucun heartbeat',
-    runnerSetupTitle: 'L’enregistrement ne crée que l’identité', runnerSetupCopy: 'Déployez le runner support sur un hôte contrôlé par le client. Ces valeurs l’associent à cet espace et à ce runner ; elles ne constituent pas la configuration complète du déploiement.', runnerTeamTitle: 'Ouvrir votre espace support', runnerTeamCopy: 'Choisissez un runner en ligne pour accéder à l’application support. Votre rôle dans l’espace détermine les actions disponibles.', runnerAppMissingForMember: 'Aucune URL d’application support n’est enregistrée pour ce runner. Demandez à un Owner ou Admin de la configurer.', runnerMemberRunnerUnavailable: 'Aucun runner en ligne avec une application support n’est disponible. Demandez à un Owner ou Admin de vérifier son heartbeat et son URL.', runnerSetupSelect: 'Identité du runner', runnerTeamSelect: 'Runner support disponible', runnerSetupCopyButton: 'Copier les valeurs d’identité', runnerSetupCopied: 'Copié', runnerSetupMissing: 'Créez un enregistrement de runner pour obtenir ses valeurs d’identité.', runnerSetupUnavailable: 'Aucun enregistrement de runner utilisable. Enregistrez un nouveau runner avant de copier les valeurs de configuration.', runnerSetupAuthNote: 'Complétez l’issuer OIDC, les clés de signature, le JWKS, les hôtes autorisés et les origines navigateur dans la configuration du runner.', runnerSetupTokenNote: 'Le jeton d’enrôlement à usage unique s’affiche seulement après la création. Collez-le dans « Connexion du runner » dans la configuration de l’application support. Conservez-le dans un coffre approuvé ; ne le commitez jamais.', runnerSetupHeartbeatNote: 'Un heartbeat récent confirme que le runner peut joindre ce control plane. Un nouveau déploiement reste hors ligne tant que son heartbeat n’est pas accepté.',
+    runnerSetupTitle: 'Connecter un runner support', runnerSetupCopy: 'Générez la configuration complète d’authentification de ce runner. La clé d’audit aléatoire est créée dans ce navigateur et n’est pas enregistrée dans le control plane.', runnerTeamTitle: 'Ouvrir votre espace support', runnerTeamCopy: 'Choisissez un runner en ligne pour accéder à l’application support. Votre rôle dans l’espace détermine les actions disponibles.', runnerAppMissingForMember: 'Aucune URL d’application support n’est enregistrée pour ce runner. Demandez à un Owner ou Admin de la configurer.', runnerMemberRunnerUnavailable: 'Aucun runner en ligne avec une application support n’est disponible. Demandez à un Owner ou Admin de vérifier son heartbeat et son URL.', runnerSetupSelect: 'Identité du runner', runnerTeamSelect: 'Runner support disponible', runnerSetupCopyButton: 'Générer et copier la configuration', runnerSetupCopied: 'Copié', runnerSetupMissing: 'Créez un enregistrement de runner pour obtenir ses valeurs d’identité.', runnerSetupUnavailable: 'Aucun enregistrement de runner utilisable. Enregistrez un nouveau runner avant de copier les valeurs de configuration.', runnerSetupAuthNote: 'La configuration comprend l’issuer et le JWKS du control plane, les hôtes et origines autorisés du runner et une clé d’audit aléatoire. Gardez cette clé stable dans l’environnement du runner, sinon les identifiants pseudonymisés des acteurs d’audit changeront. Ajoutez séparément le jeton d’enrôlement à usage unique après le déploiement.', runnerSetupTokenNote: 'Le jeton d’enrôlement à usage unique s’affiche seulement après la création. Collez-le dans « Connexion du runner » dans la configuration de l’application support. Conservez-le dans un coffre approuvé ; ne le commitez jamais.', runnerSetupHeartbeatNote: 'Un heartbeat récent confirme que le runner peut joindre ce control plane. Un nouveau déploiement reste hors ligne tant que son heartbeat n’est pas accepté.',
     runnerAppUrl: 'URL de l’application support', runnerAppUrlHelp: 'URL HTTPS de l’application de ce runner. HTTP est accepté uniquement sur localhost en développement. Les paramètres et fragments sont interdits.', runnerAppUrlPlaceholder: 'https://support.exemple.fr', saveRunnerAppUrl: 'Enregistrer l’URL', openRunnerApp: 'Ouvrir la configuration et les vérifications', openSupportApp: 'Ouvrir l’espace support', runnerAppUrlSaved: 'URL du runner enregistrée.',
     runnerHandoffNote: 'L’ouverture crée un code de transfert à usage unique et de courte durée pour ce runner. Le runner l’échange directement avec le control plane ; le jeton d’organisation reste dans un cookie HttpOnly et les tickets restent sur le runner.',
     runnerLaunchUnavailable: 'Choisissez un runner support en ligne avant de l’ouvrir.', runnerLaunchSignInAgain: 'La connexion ne peut pas être transférée de manière sûre. Reconnectez-vous puis réessayez.', runnerLaunchPopupBlocked: 'Autorisez la fenêtre de l’espace support, puis réessayez.', runnerLaunchTimedOut: 'Le runner n’a pas terminé le transfert sécurisé de connexion. Vérifiez son déploiement puis réessayez.', runnerLaunchFailed: 'Impossible d’ouvrir le runner support.', runnerLaunchOpened: 'L’espace support est ouvert avec votre session actuelle.',
@@ -74,7 +77,20 @@ const copy = {
     noAccess: 'Vous n’avez pas accès à cet espace.', noPermission: 'Votre rôle ne permet pas cette action.', requestFailed: 'La requête n’a pas abouti.', requestValidationFailed: 'La validation a échoué. Vérifiez les champs requis puis réessayez.',
     rateLimited: (seconds: number) => `Trop d’actions de configuration. Réessayez dans ${seconds} secondes.`,
     confirmRemove: 'Retirer ce membre de l’espace ?', confirmRevokeRunner: 'Révoquer cet identifiant runner ? Ses heartbeats seront immédiatement refusés.', confirmRevokeInvite: 'Révoquer cette invitation ?',
-    locale: 'Langue', oneTime: 'Affiché une fois', activeWorkspace: 'Espace actif', emptyWorkspace: 'Créez un espace pour commencer à inviter votre équipe.', ownerAdmin: 'Seuls les Owners et Admins peuvent gérer les membres et les runners.', runnerExpiry: 'Les identifiants runner expirent sous 90 jours maximum.', auditHelp: 'Modifications de l’espace et événements de suivi. Le contenu des tickets n’est pas enregistré ici.', recentRunActivity: 'Activité récente des exécutions', recentRunActivityHelp: 'Comptages sur les 100 derniers événements d’audit de l’espace. Le contenu des exécutions n’est pas inclus.', decisions: 'Décisions humaines', decisionBreakdown: (approved: number, edited: number, rejected: number) => `${approved} approuvées · ${edited} modifiées · ${rejected} refusées`, confirmedReplies: 'Réponses confirmées', uncertainReplies: 'Réponses incertaines', failedReplies: 'Échecs de publication', simulatedReplies: 'Publications simulées',
+    locale: 'Langue', oneTime: 'Affiché une fois', activeWorkspace: 'Espace actif', emptyWorkspace: 'Créez un espace pour commencer à inviter votre équipe.', ownerAdmin: 'Seuls les Owners et Admins peuvent gérer les membres et les runners.', runnerExpiry: 'Les identifiants runner expirent sous 90 jours maximum.', auditHelp: 'Modifications de l’espace et événements de suivi. Le contenu des tickets n’est pas enregistré ici.', recentRunActivity: 'Activité récente des exécutions', recentRunActivityHelp: 'Comptages sur les 100 derniers événements d’audit de l’espace. Le contenu des exécutions n’est pas inclus.', auditStorage: 'Stockage des métadonnées d’audit', auditStorageHelp: 'Les métadonnées d’audit du control plane et du runner sont supprimées selon la durée de conservation de l’espace indiquée ci-dessous. Ce rapport affiche uniquement des volumes et dates, jamais les charges utiles ni les identifiants de ticket.', auditRows: 'Événements runner conservés', auditControlRows: 'Événements d’espace conservés', auditOldest: 'Réception la plus ancienne', auditNewest: 'Réception la plus récente', auditTypes: 'Catégories runner', auditControlTypes: 'Catégories espace', decisions: 'Décisions humaines', decisionBreakdown: (approved: number, edited: number, rejected: number) => `${approved} approuvées · ${edited} modifiées · ${rejected} refusées`, confirmedReplies: 'Réponses confirmées', uncertainReplies: 'Réponses incertaines', failedReplies: 'Échecs de publication', simulatedReplies: 'Publications simulées', modelRequestAttempts: 'Tentatives de requête modèle', modelRequestAttemptsHelp: 'Tentatives rapportées par le runner. Ce chiffre ne représente pas une facture ni une estimation de coût.',
+  },
+} as const
+
+const auditRetentionCopy = {
+  en: {
+    help: 'Choose how long workspace and runner audit metadata is kept. Ticket content is never included. Shortening this period immediately removes older events; expired events are also removed hourly.',
+    label: 'Keep audit metadata for (days)', save: 'Save retention', saved: (workspace: number, runner: number) => `Audit retention saved. Removed ${workspace} workspace and ${runner} runner events.`,
+    current: (days: number) => `Automatic cleanup after ${days} days`,
+  },
+  fr: {
+    help: 'Choisissez la durée de conservation des métadonnées d’audit de l’espace et du runner. Le contenu des tickets n’est jamais inclus. Une réduction supprime immédiatement les événements plus anciens ; les événements expirés sont aussi supprimés chaque heure.',
+    label: 'Conserver les métadonnées (jours)', save: 'Enregistrer la durée', saved: (workspace: number, runner: number) => `Durée enregistrée. ${workspace} événements d’espace et ${runner} événements runner supprimés.`,
+    current: (days: number) => `Purge automatique après ${days} jours`,
   },
 } as const
 
@@ -196,6 +212,8 @@ export default function ControlPlaneApp() {
   const [invitations, setInvitations] = useState<Invitation[]>([])
   const [runners, setRunners] = useState<Runner[]>([])
   const [audit, setAudit] = useState<AuditEvent[]>([])
+  const [auditStorage, setAuditStorage] = useState<AuditStorageReport | null>(null)
+  const [auditRetentionDays, setAuditRetentionDays] = useState('365')
   const [section, setSection] = useState<Section>('members')
   const [busy, setBusy] = useState(false)
   const [booting, setBooting] = useState(true)
@@ -213,6 +231,8 @@ export default function ControlPlaneApp() {
   const [copied, setCopied] = useState(false)
   const [runnerSetupCopied, setRunnerSetupCopied] = useState(false)
   const [runnerSetupId, setRunnerSetupId] = useState('')
+  const [runnerSetupEnvironment, setRunnerSetupEnvironment] = useState('')
+  const runnerAuditKeys = useRef<Record<string, string>>({})
   const [runnerAppUrlDraft, setRunnerAppUrlDraft] = useState('')
   const oidcIssuer = authConfig?.issuer
   const oidcClientId = authConfig?.client_id
@@ -221,7 +241,7 @@ export default function ControlPlaneApp() {
   const api = useCallback(async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
     const headers = new Headers(init.headers)
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-    const response = await fetch(path, { ...init, headers, cache: 'no-store', credentials: 'same-origin' })
+    const response = await fetchWithBrowserSessionRefresh(path, { ...init, headers })
     if (response.status === 401) {
       setAuthenticated(false)
       setIdentity(null)
@@ -253,17 +273,20 @@ export default function ControlPlaneApp() {
     setInvitations([])
     setRunners([])
     setAudit([])
+    setAuditStorage(null)
     const hasAdminAccess = selected.role === 'Owner' || selected.role === 'Admin'
     let memberRows: Member[]
     let invitationRows: Invitation[]
     let runnerRows: Runner[]
     let auditRows: AuditEvent[]
+    let auditStorageReport: AuditStorageReport | null
     try {
-      [memberRows, invitationRows, runnerRows, auditRows] = await Promise.all([
+      [memberRows, invitationRows, runnerRows, auditRows, auditStorageReport] = await Promise.all([
         api<Member[]>(`/api/v1/workspaces/${encodeURIComponent(selected.id)}/members`),
         hasAdminAccess ? api<Invitation[]>(`/api/v1/workspaces/${encodeURIComponent(selected.id)}/invitations`) : Promise.resolve([]),
         api<Runner[]>(`/api/v1/workspaces/${encodeURIComponent(selected.id)}/runners`),
         hasAdminAccess ? api<AuditEvent[]>(`/api/v1/workspaces/${encodeURIComponent(selected.id)}/audit?limit=100`) : Promise.resolve([]),
+        hasAdminAccess ? api<AuditStorageReport>(`/api/v1/workspaces/${encodeURIComponent(selected.id)}/audit/storage`) : Promise.resolve(null),
       ])
     } catch (caught) {
       if (loadId !== workspaceLoadId.current) return
@@ -274,6 +297,8 @@ export default function ControlPlaneApp() {
     setInvitations(invitationRows)
     setRunners(runnerRows)
     setAudit(auditRows)
+    setAuditStorage(auditStorageReport)
+    if (auditStorageReport) setAuditRetentionDays(String(auditStorageReport.retention_days))
   }, [api])
 
   const refreshIdentity = useCallback(async (preferredId?: string) => {
@@ -400,8 +425,7 @@ export default function ControlPlaneApp() {
       sessionStorage.setItem('sws-oidc-state', state)
       sessionStorage.setItem('sws-oidc-verifier', verifier)
       sessionStorage.setItem('sws-oidc-nonce', nonce)
-      const parameters: Record<string, string> = { response_type: 'code', client_id: authConfig.client_id, redirect_uri: authConfig.redirect_uri, scope: 'openid email profile', state, nonce, code_challenge: await challengeFor(verifier), code_challenge_method: 'S256' }
-      if (authConfig.audience) { parameters.audience = authConfig.audience; parameters.resource = authConfig.audience }
+      const parameters = addOidcAudienceParameter({ response_type: 'code', client_id: authConfig.client_id, redirect_uri: authConfig.redirect_uri, scope: 'openid email profile offline_access', state, nonce, code_challenge: await challengeFor(verifier), code_challenge_method: 'S256' }, authConfig.audience, authConfig.audience_parameter)
       const url = new URL(authorize)
       url.search = new URLSearchParams(parameters).toString()
       window.location.assign(url.toString())
@@ -480,6 +504,18 @@ export default function ControlPlaneApp() {
     await refreshWorkspaceData(workspace)
   })
 
+  const saveAuditRetention = () => workspace && run(async () => {
+    const retentionDays = Number(auditRetentionDays)
+    if (!Number.isInteger(retentionDays) || retentionDays < 30 || retentionDays > 3650) {
+      throw new Error(locale === 'fr' ? 'La durée doit être comprise entre 30 et 3 650 jours.' : 'Retention must be between 30 and 3,650 days.')
+    }
+    const outcome = await api<{ purged_control_events: number; purged_runner_events: number }>(`/api/v1/workspaces/${encodeURIComponent(workspace.id)}/audit/retention`, {
+      method: 'PATCH', body: JSON.stringify({ retention_days: retentionDays }),
+    })
+    await refreshWorkspaceData(workspace)
+    setNotice(auditRetentionCopy[locale].saved(outcome.purged_control_events, outcome.purged_runner_events))
+  })
+
   const redeemInvitation = () => run(async () => {
     const accepted = await api<{ workspace_id: string }>(`/api/v1/invitations/${encodeURIComponent(redeemId)}/redeem`, { method: 'POST', body: JSON.stringify({ token: redeemToken }) })
     await refreshIdentity(accepted.workspace_id); setRedeemId(''); setRedeemToken('')
@@ -522,18 +558,58 @@ export default function ControlPlaneApp() {
 
   const copyRunnerIdentityValues = async () => {
     if (!workspace || !runnerForSetup) return
-    const environment = [
-      'SUPPORT_RUNNER_AUTH_ENABLED=true',
-      `SUPPORT_CONTROL_PLANE_API_URL=${window.location.origin}`,
-      `SUPPORT_WORKSPACE_ID=${workspace.id}`,
-      `SUPPORT_RUNNER_ID=${runnerForSetup.id}`,
-    ].join('\n')
     try {
+      if (!runnerForSetup.app_url) {
+        setError(locale === 'fr'
+          ? 'Enregistrez l’URL HTTPS de l’application du runner avant de générer sa configuration.'
+          : 'Save the runner application URL before generating its authentication configuration.')
+        return
+      }
+      const runnerUrl = new URL(runnerForSetup.app_url)
+      const sessionConfig = await api<{ issuer: string; jwks_path: string }>(
+        '/.well-known/runner-session-config.json',
+      )
+      const issuerUrl = new URL(sessionConfig.issuer)
+      if (
+        /[\r\n]/.test(sessionConfig.issuer)
+        || issuerUrl.protocol !== 'https:'
+        || issuerUrl.username
+        || issuerUrl.password
+        || issuerUrl.search
+        || issuerUrl.hash
+        || sessionConfig.jwks_path !== '/.well-known/runner-session-jwks.json'
+      ) {
+        throw new Error(locale === 'fr'
+          ? 'La configuration publique de signature du control plane est invalide.'
+          : 'The control-plane public signing configuration is invalid.')
+      }
+      const auditKeyStorageKey = `sws-runner-audit-key:${workspace.id}:${runnerForSetup.id}`
+      let auditKey = runnerAuditKeys.current[runnerForSetup.id] ?? ''
+      if (!auditKey) {
+        try { auditKey = sessionStorage.getItem(auditKeyStorageKey) ?? '' } catch { /* Continue with a new in-memory key. */ }
+      }
+      if (!auditKey) {
+        auditKey = randomValue(32)
+        try { sessionStorage.setItem(auditKeyStorageKey, auditKey) } catch { /* Keep it in memory if browser storage is unavailable. */ }
+      }
+      runnerAuditKeys.current[runnerForSetup.id] = auditKey
+      const environment = [
+        'SUPPORT_RUNNER_AUTH_ENABLED=true',
+        `SUPPORT_CONTROL_PLANE_API_URL=${window.location.origin}`,
+        `SUPPORT_WORKSPACE_ID=${workspace.id}`,
+        `SUPPORT_RUNNER_ID=${runnerForSetup.id}`,
+        `SUPPORT_RUNNER_SESSION_ISSUER=${sessionConfig.issuer}`,
+        `SUPPORT_RUNNER_SESSION_JWKS_URI=${new URL(sessionConfig.jwks_path, window.location.origin).toString()}`,
+        `SUPPORT_RUNNER_ALLOWED_HOSTS=${runnerUrl.hostname}`,
+        `SUPPORT_RUNNER_ALLOWED_ORIGINS=${runnerUrl.origin}`,
+        `SUPPORT_RUNNER_AUDIT_HASH_KEY=${auditKey}`,
+      ].join('\n')
+      setRunnerSetupEnvironment(environment)
       await navigator.clipboard.writeText(environment)
       setRunnerSetupCopied(true)
       window.setTimeout(() => setRunnerSetupCopied(false), 1800)
-    } catch {
-      setError(locale === 'fr' ? 'Copie impossible. Sélectionnez les valeurs et copiez-les manuellement.' : 'Could not copy. Select the values and copy them manually.')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : t.requestFailed)
     }
   }
 
@@ -543,6 +619,8 @@ export default function ControlPlaneApp() {
   const runnerForSetup = selectSetupRunner(selectableSetupRunners, runnerSetupId)
   useEffect(() => {
     setRunnerAppUrlDraft(runnerForSetup?.app_url ?? '')
+    setRunnerSetupEnvironment('')
+    setRunnerSetupCopied(false)
   }, [runnerForSetup?.id, runnerForSetup?.app_url])
   const runnerAppAccessState = runnerAppAccess(workspace?.role, runnerForSetup?.app_url ?? null)
   const runnerAppDestination = runnerAppAccessState.href
@@ -557,6 +635,7 @@ export default function ControlPlaneApp() {
     )
     setRunners((current) => current.map((runner) => runner.id === updated.id ? { ...runner, app_url: updated.app_url } : runner))
     setRunnerAppUrlDraft(updated.app_url ?? '')
+    setRunnerSetupEnvironment('')
     setNotice(t.runnerAppUrlSaved)
   })
 
@@ -694,7 +773,7 @@ export default function ControlPlaneApp() {
                 {runnerAppDestination && <p className="cp-section-note">{t.runnerHandoffNote}</p>}
                 {!canAdmin && !runnerAppDestination && <p className="cp-runner-setup-empty" role="status">{t.runnerAppMissingForMember}</p>}
                 {canAdmin && <div className="cp-runner-app-url"><div className="cp-field grow"><label htmlFor="cp-runner-app-url">{t.runnerAppUrl}</label><input id="cp-runner-app-url" type="url" maxLength={2048} value={runnerAppUrlDraft} onChange={(event) => setRunnerAppUrlDraft(event.target.value)} placeholder={t.runnerAppUrlPlaceholder} aria-describedby="cp-runner-app-url-help"/><small id="cp-runner-app-url-help">{t.runnerAppUrlHelp}</small></div><button className="cp-secondary" onClick={() => void saveRunnerAppUrl()} disabled={busy}>{busy ? '…' : t.saveRunnerAppUrl}</button></div>}
-                {canAdmin && <><pre className="cp-runner-env"><code>{`SUPPORT_RUNNER_AUTH_ENABLED=true\nSUPPORT_CONTROL_PLANE_API_URL=${window.location.origin}\nSUPPORT_WORKSPACE_ID=${workspace.id}\nSUPPORT_RUNNER_ID=${runnerForSetup.id}`}</code></pre><div className="cp-runner-setup-notes"><p>{t.runnerSetupAuthNote}</p><p>{t.runnerSetupTokenNote}</p><p>{t.runnerSetupHeartbeatNote}</p></div></>}
+                {canAdmin && <><pre className="cp-runner-env"><code>{runnerSetupEnvironment || (locale === 'fr' ? 'Générez la configuration complète après avoir enregistré l’URL du runner.' : 'Generate the complete configuration after saving the runner URL.')}</code></pre><div className="cp-runner-setup-notes"><p>{t.runnerSetupAuthNote}</p><p>{t.runnerSetupTokenNote}</p><p>{t.runnerSetupHeartbeatNote}</p></div></>}
               </> : <p className="cp-runner-setup-empty" role="status">{canAdmin ? (runners.length ? t.runnerSetupUnavailable : t.runnerSetupMissing) : t.runnerMemberRunnerUnavailable}</p>}
             </section>
             <div className="cp-table-wrap"><table><thead><tr><th>{t.runnerName}</th><th>{t.status}</th><th>{t.heartbeat}</th><th>{t.expires}</th><th>{t.actions}</th></tr></thead><tbody>{runners.map((runner) => { const expired = isExpired(runner.expires_at); const stopped = Boolean(runner.revoked_at); const isRecent = hasRecentHeartbeat(runner.last_heartbeat_at); return <tr key={runner.id}><td><div className="cp-person"><span className="cp-avatar small"><Activity size={14}/></span><span><b>{runner.name}</b><small>{runner.id}</small></span></div></td><td><span className={`cp-status ${stopped || expired ? 'revoked' : isRecent ? 'accepted' : 'pending'}`}>{stopped ? t.revoked : expired ? t.expired : isRecent ? t.recent : t.offline}</span></td><td>{friendlyDate(runner.last_heartbeat_at, locale)}</td><td>{friendlyDate(runner.expires_at, locale)}</td><td>{canAdmin && !stopped && !expired && <><button className="cp-text-action" onClick={() => rotateRunnerCredential(runner)} disabled={busy}>{t.rotateRunner}</button><button className="cp-text-danger" onClick={() => revokeRunner(runner)} disabled={busy}>{t.revoke}</button></>}</td></tr>})}</tbody></table>{!runners.length && <p className="cp-empty">{t.noRunners}</p>}</div>
@@ -707,8 +786,29 @@ export default function ControlPlaneApp() {
                 <article><span>{t.decisions}</span><strong>{runActivity.decisions}</strong><small>{t.decisionBreakdown(runActivity.approved, runActivity.edited, runActivity.rejected)}</small></article>
                 <article><span>{t.confirmedReplies}</span><strong>{runActivity.published}</strong><small>{t.uncertainReplies}: {runActivity.unknown} · {t.failedReplies}: {runActivity.failed}</small></article>
                 <article><span>{t.simulatedReplies}</span><strong>{runActivity.simulated}</strong><small>{locale === 'fr' ? 'Aucune écriture externe' : 'No external write'}</small></article>
+                <article><span>{t.modelRequestAttempts}</span><strong>{runActivity.modelCalls}</strong><small>{t.modelRequestAttemptsHelp}</small></article>
               </div>
             </section>
+            {auditStorage && <section className="cp-activity-summary" aria-labelledby="cp-audit-storage-title">
+              <div className="cp-activity-heading"><div><h2 id="cp-audit-storage-title">{t.auditStorage}</h2><p>{auditRetentionCopy[locale].help}</p></div><ShieldCheck size={18}/></div>
+              <form className="cp-form-row" onSubmit={(event) => { event.preventDefault(); void saveAuditRetention() }}>
+                <div className="cp-field"><label htmlFor="cp-audit-retention">{auditRetentionCopy[locale].label}</label><input id="cp-audit-retention" type="number" min={30} max={3650} step={1} value={auditRetentionDays} onChange={(event) => setAuditRetentionDays(event.target.value)} /></div>
+                <button className="cp-secondary" disabled={busy}>{auditRetentionCopy[locale].save}</button>
+                <span className="cp-status accepted">{auditRetentionCopy[locale].current(auditStorage.retention_days)}</span>
+              </form>
+              <div className="cp-activity-grid">
+                <article><span>{t.auditRows}</span><strong>{auditStorage.row_count.toLocaleString(locale)}</strong><small>{auditRetentionCopy[locale].current(auditStorage.retention_days)}</small></article>
+                <article><span>{t.auditOldest}</span><strong className="cp-activity-date">{auditStorage.oldest_received_at ? friendlyDate(auditStorage.oldest_received_at, locale) : t.never}</strong><small>{t.auditStorage}</small></article>
+                <article><span>{t.auditNewest}</span><strong className="cp-activity-date">{auditStorage.newest_received_at ? friendlyDate(auditStorage.newest_received_at, locale) : t.never}</strong><small>{t.auditStorage}</small></article>
+              </div>
+              {auditStorage.by_event_type.length > 0 && <ul className="cp-audit-storage-types" aria-label={t.auditTypes}>{auditStorage.by_event_type.map((item) => <li key={item.event_type}><code>{item.event_type}</code><strong>{item.row_count.toLocaleString(locale)}</strong></li>)}</ul>}
+              <div className="cp-activity-grid">
+                <article><span>{t.auditControlRows}</span><strong>{auditStorage.control_plane.row_count.toLocaleString(locale)}</strong><small>{auditRetentionCopy[locale].current(auditStorage.retention_days)}</small></article>
+                <article><span>{t.auditOldest}</span><strong className="cp-activity-date">{auditStorage.control_plane.oldest_occurred_at ? friendlyDate(auditStorage.control_plane.oldest_occurred_at, locale) : t.never}</strong><small>{t.auditStorage}</small></article>
+                <article><span>{t.auditNewest}</span><strong className="cp-activity-date">{auditStorage.control_plane.newest_occurred_at ? friendlyDate(auditStorage.control_plane.newest_occurred_at, locale) : t.never}</strong><small>{t.auditStorage}</small></article>
+              </div>
+              {auditStorage.control_plane.by_event_type.length > 0 && <ul className="cp-audit-storage-types" aria-label={t.auditControlTypes}>{auditStorage.control_plane.by_event_type.map((item) => <li key={item.event_type}><code>{item.event_type}</code><strong>{item.row_count.toLocaleString(locale)}</strong></li>)}</ul>}
+            </section>}
             <div className="cp-table-wrap"><table><thead><tr><th>{t.created}</th><th>{t.actions}</th><th>{t.member}</th><th>{t.workspace}</th></tr></thead><tbody>{audit.map((event) => { const actor = members.find((member) => member.audit_subject_id === event.actor_subject)?.email ?? event.actor_subject; const target = event.target_type === 'membership' ? members.find((member) => member.audit_subject_id === event.target_id)?.email ?? event.target_id : event.target_id; return <tr key={event.id}><td>{friendlyDate(event.occurred_at, locale)}</td><td><span className="cp-event-type">{event.event_type}</span></td><td>{actor}</td><td>{event.target_type} · {target}</td></tr> })}</tbody></table>{!audit.length && <p className="cp-empty">{t.noAudit}</p>}</div>
           </>}
           {section === 'members' && <form className="cp-redeem" onSubmit={(event) => { event.preventDefault(); void redeemInvitation() }}><div><h2>{t.redeem}</h2><p>{locale === 'fr' ? 'Utilisez l’identifiant et le jeton reçus par un canal sécurisé.' : 'Use the ID and token received through a secure channel.'}</p></div><div className="cp-form-row"><div className="cp-field"><label htmlFor="cp-redeem-id">{t.redeemId}</label><input id="cp-redeem-id" value={redeemId} onChange={(event) => setRedeemId(event.target.value)} required/></div><div className="cp-field grow"><label htmlFor="cp-redeem-token">{t.redeemToken}</label><input id="cp-redeem-token" type="password" autoComplete="off" value={redeemToken} onChange={(event) => setRedeemToken(event.target.value)} required/></div><button className="cp-secondary" disabled={busy || !redeemId || !redeemToken}>{t.acceptInvite}</button></div></form>}

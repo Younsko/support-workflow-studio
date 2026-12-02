@@ -4,6 +4,7 @@ import os
 import secrets
 from datetime import UTC, datetime, timedelta
 from time import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -110,9 +111,117 @@ def test_control_plane_api_requires_oidc_bearer_before_workspace_access(
     assert client.get("/docs").status_code == 404
 
 
+def test_control_plane_readiness_requires_database_oidc_and_session_signing(
+    monkeypatch,
+) -> None:
+    class ReadyStore:
+        def check_ready(self) -> None:
+            return None
+
+    for name in (
+        "CONTROL_PLANE_OIDC_ISSUER",
+        "CONTROL_PLANE_OIDC_AUDIENCE",
+        "CONTROL_PLANE_OIDC_JWKS_URI",
+        "CONTROL_PLANE_OIDC_CLIENT_ID",
+        "CONTROL_PLANE_OIDC_REDIRECT_URI",
+        "CONTROL_PLANE_ALLOWED_ORIGINS",
+        "CONTROL_PLANE_SESSION_ISSUER",
+        "CONTROL_PLANE_SESSION_KEY_ID",
+        "CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM",
+        "CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    client = TestClient(create_control_plane_app(ReadyStore()))
+
+    assert client.get("/health/live").status_code == 200
+    response = client.get("/health/ready")
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Control-plane identity and session signing are not ready."
+    }
+
+
+def test_control_plane_readiness_sanitizes_database_errors(monkeypatch) -> None:
+    class FailedStore:
+        def check_ready(self) -> None:
+            raise RuntimeError("private-database-host-and-password")
+
+    client = TestClient(create_control_plane_app(FailedStore()))
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Control-plane storage is unavailable."}
+    assert "private-database-host-and-password" not in response.text
+
+
+def test_control_plane_readiness_fails_when_session_signing_key_is_invalid(
+    monkeypatch,
+) -> None:
+    class ReadyStore:
+        def check_ready(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        control_plane_api.OIDCConfig,
+        "from_env",
+        classmethod(lambda cls: object()),
+    )
+    monkeypatch.setattr(
+        control_plane_api, "_configured_oidc_browser_client", lambda: ("client", "uri")
+    )
+
+    def invalid_signing_config(cls):
+        raise control_plane_api.SessionTokenConfigurationError(
+            "private-key-path-must-not-be-returned"
+        )
+
+    monkeypatch.setattr(
+        control_plane_api.SessionSigningConfig,
+        "from_env",
+        classmethod(invalid_signing_config),
+    )
+    response = TestClient(create_control_plane_app(ReadyStore())).get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Control-plane identity and session signing are not ready."
+    }
+    assert "private-key-path-must-not-be-returned" not in response.text
+
+
+def test_control_plane_readiness_reports_ready_when_required_dependencies_are_valid(
+    monkeypatch,
+) -> None:
+    class ReadyStore:
+        def check_ready(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        control_plane_api.OIDCConfig,
+        "from_env",
+        classmethod(lambda cls: object()),
+    )
+    monkeypatch.setattr(
+        control_plane_api, "_configured_oidc_browser_client", lambda: ("client", "uri")
+    )
+    monkeypatch.setattr(
+        control_plane_api.SessionSigningConfig,
+        "from_env",
+        classmethod(lambda cls: object()),
+    )
+
+    response = TestClient(create_control_plane_app(ReadyStore())).get("/health/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
 def test_public_auth_config_contains_only_browser_safe_oidc_values(monkeypatch) -> None:
     monkeypatch.setenv("CONTROL_PLANE_OIDC_ISSUER", "https://login.example.test/")
     monkeypatch.setenv("CONTROL_PLANE_OIDC_AUDIENCE", "private-api-audience")
+    monkeypatch.setenv("CONTROL_PLANE_OIDC_AUDIENCE_PARAMETER", "resource")
     monkeypatch.setenv(
         "CONTROL_PLANE_OIDC_JWKS_URI", "https://login.example.test/keys"
     )
@@ -127,6 +236,7 @@ def test_public_auth_config_contains_only_browser_safe_oidc_values(monkeypatch) 
         "configured": True,
         "issuer": "https://login.example.test/",
         "audience": "private-api-audience",
+        "audience_parameter": "resource",
         "client_id": "public-browser-client",
         "redirect_uri": "https://console.example.test/control-plane.html",
     }
@@ -135,6 +245,63 @@ def test_public_auth_config_contains_only_browser_safe_oidc_values(monkeypatch) 
 
 def test_control_plane_store_requires_a_stable_audit_hash_key(monkeypatch) -> None:
     monkeypatch.setenv("SUPPORT_CONTROL_PLANE_DATABASE_URL", "postgresql://db.invalid/control_plane")
+    monkeypatch.delenv("SUPPORT_WORKFLOW_DATABASE_URL", raising=False)
+    monkeypatch.delenv("CONTROL_PLANE_AUDIT_HASH_KEY", raising=False)
+    monkeypatch.delenv("CONTROL_PLANE_AUDIT_HASH_KEY_FILE", raising=False)
+    app = create_control_plane_app()
+    request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
+
+    with pytest.raises(HTTPException) as error:
+        get_control_plane_store(request)
+
+    assert error.value.status_code == 503
+    assert "pseudonymization" in str(error.value.detail)
+
+
+def test_control_plane_store_loads_audit_hash_key_from_secret_file(
+    monkeypatch, tmp_path
+) -> None:
+    secret = "stable-audit-key-that-never-enters-compose-environment"
+    secret_file = tmp_path / "audit-key"
+    secret_file.write_text(secret, encoding="utf-8")
+    monkeypatch.setenv(
+        "SUPPORT_CONTROL_PLANE_DATABASE_URL",
+        "postgresql://db.invalid/control_plane",
+    )
+    monkeypatch.delenv("SUPPORT_WORKFLOW_DATABASE_URL", raising=False)
+    monkeypatch.setenv("CONTROL_PLANE_AUDIT_HASH_KEY_FILE", str(secret_file))
+    monkeypatch.delenv("CONTROL_PLANE_AUDIT_HASH_KEY", raising=False)
+    captured: dict[str, object] = {}
+
+    class CapturingStore:
+        def __init__(self, dsn: str, *, audit_hash_key: bytes) -> None:
+            captured["dsn"] = dsn
+            captured["audit_hash_key"] = audit_hash_key
+
+    monkeypatch.setattr(control_plane_api, "PostgresControlPlaneStore", CapturingStore)
+    app = create_control_plane_app()
+    request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
+
+    store = get_control_plane_store(request)
+
+    assert store is app.state.control_plane_store
+    assert captured == {
+        "dsn": "postgresql://db.invalid/control_plane",
+        "audit_hash_key": secret.encode("utf-8"),
+    }
+
+
+def test_control_plane_store_fails_closed_when_audit_secret_file_is_unavailable(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv(
+        "SUPPORT_CONTROL_PLANE_DATABASE_URL",
+        "postgresql://db.invalid/control_plane",
+    )
+    monkeypatch.delenv("SUPPORT_WORKFLOW_DATABASE_URL", raising=False)
+    monkeypatch.setenv(
+        "CONTROL_PLANE_AUDIT_HASH_KEY_FILE", str(tmp_path / "missing-key")
+    )
     monkeypatch.delenv("CONTROL_PLANE_AUDIT_HASH_KEY", raising=False)
     app = create_control_plane_app()
     request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
@@ -582,6 +749,36 @@ def test_runner_session_is_workspace_and_runner_bound_and_non_cacheable(monkeypa
     assert "private" not in TestClient(app).get(
         "/.well-known/runner-session-jwks.json"
     ).text.casefold()
+    session_config = TestClient(app).get("/.well-known/runner-session-config.json")
+    assert session_config.status_code == 200
+    assert session_config.json() == {
+        "issuer": "https://control.example.test",
+        "jwks_path": "/.well-known/runner-session-jwks.json",
+    }
+    assert session_config.headers["cache-control"] == "public, max-age=60"
+
+
+def test_public_runner_session_configuration_exposes_only_verifier_metadata(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        SessionSigningConfig,
+        "from_env",
+        classmethod(
+            lambda _cls: SimpleNamespace(issuer="https://control.example.test")
+        ),
+    )
+
+    response = TestClient(create_control_plane_app()).get(
+        "/.well-known/runner-session-config.json"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "issuer": "https://control.example.test",
+        "jwks_path": "/.well-known/runner-session-jwks.json",
+    }
+    assert response.headers["cache-control"] == "public, max-age=60"
 
 
 def test_runner_external_write_authorization_rechecks_current_membership(monkeypatch) -> None:
@@ -632,6 +829,8 @@ def test_runner_external_write_authorization_rechecks_current_membership(monkeyp
                 "approve_draft": {"Owner", "Admin", "Approver"},
                 "manage_connections": {"Owner", "Admin"},
                 "publish_ticket_reply": {"Owner", "Admin", "Approver"},
+                "bootstrap_review_device": {"Owner"},
+                "approve_review_device": {"Owner", "Admin"},
             }
             if action not in action_roles or self.role not in action_roles[action]:
                 raise MembershipDenied("Current workspace role cannot perform this action.")
@@ -729,6 +928,73 @@ def test_audit_limit_is_rejected_at_the_http_boundary() -> None:
     assert too_large.status_code == 422
 
 
+def test_runner_event_storage_report_endpoint_is_no_store_and_metadata_only() -> None:
+    workspace_id = "a" * 32
+    report = {
+        "scope": "workspace_audit_metadata",
+        "payloads_included": False,
+        "retention_policy": "workspace_days",
+        "retention_days": 365,
+        "row_count": 0,
+        "oldest_received_at": None,
+        "newest_received_at": None,
+        "by_event_type": [],
+    }
+
+    class StoreStub:
+        def runner_event_storage_report(self, actual_workspace_id, subject):
+            assert actual_workspace_id == workspace_id
+            assert subject == "subject-1"
+            return report
+
+    app = create_control_plane_app()
+    app.dependency_overrides[current_principal] = lambda: Principal(
+        subject="subject-1", email="person@example.test"
+    )
+    app.dependency_overrides[get_control_plane_store] = lambda: StoreStub()
+    response = TestClient(app).get(
+        f"/api/v1/workspaces/{workspace_id}/audit/storage"
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == report
+
+
+def test_audit_retention_endpoint_validates_and_persists_through_store_contract() -> None:
+    workspace_id = "a" * 32
+
+    class StoreStub:
+        def set_audit_retention(self, actual_workspace_id, subject, retention_days):
+            assert actual_workspace_id == workspace_id
+            assert subject == "subject-1"
+            assert retention_days == 120
+            return {
+                "retention_days": retention_days,
+                "purged_control_events": 3,
+                "purged_runner_events": 4,
+            }
+
+    app = create_control_plane_app()
+    app.dependency_overrides[current_principal] = lambda: Principal(
+        subject="subject-1", email="person@example.test"
+    )
+    app.dependency_overrides[get_control_plane_store] = lambda: StoreStub()
+    client = TestClient(app)
+    path = f"/api/v1/workspaces/{workspace_id}/audit/retention"
+
+    invalid = client.patch(path, json={"retention_days": 29})
+    valid = client.patch(path, json={"retention_days": 120})
+
+    assert invalid.status_code == 422
+    assert valid.status_code == 200
+    assert valid.json() == {
+        "retention_days": 120,
+        "purged_control_events": 3,
+        "purged_runner_events": 4,
+    }
+
+
 def test_control_plane_validation_errors_do_not_echo_submitted_tokens() -> None:
     app = create_control_plane_app()
     app.dependency_overrides[current_principal] = lambda: Principal(
@@ -791,6 +1057,18 @@ def test_runner_enrollment_and_heartbeat_mark_credentials_as_non_cacheable() -> 
             assert token == self.token
             return {"runner_id": runner_id, "last_heartbeat_at": "now"}
 
+        def renew_runner_credential(
+            self, runner_id: str, current_token: str, proposed_token: str
+        ) -> dict[str, object]:
+            assert runner_id == "a" * 32
+            assert current_token == self.token
+            assert len(proposed_token) >= 32
+            return {
+                "runner_id": runner_id,
+                "expires_at": "2027-03-01T00:00:00+00:00",
+                "credential_renewed": True,
+            }
+
     store = StoreStub()
     app.dependency_overrides[get_control_plane_store] = lambda: store
     client = TestClient(app)
@@ -809,6 +1087,22 @@ def test_runner_enrollment_and_heartbeat_mark_credentials_as_non_cacheable() -> 
     assert enrollment.headers["cache-control"] == "no-store"
     assert heartbeat.status_code == 200
     assert heartbeat.headers["cache-control"] == "no-store"
+    renewed = client.post(
+        f"/api/v1/runners/{'a' * 32}/credential/renew",
+        headers={
+            "X-Runner-Token": token,
+            "X-Runner-Pending-Token": secrets.token_urlsafe(32),
+        },
+    )
+    assert renewed.status_code == 200
+    assert renewed.headers["cache-control"] == "no-store"
+    assert renewed.headers["pragma"] == "no-cache"
+    assert renewed.json()["credential_renewed"] is True
+    invalid_renewal = client.post(
+        f"/api/v1/runners/{'a' * 32}/credential/renew",
+        headers={"X-Runner-Token": token, "X-Runner-Pending-Token": "short"},
+    )
+    assert invalid_renewal.status_code == 422
     invalid_expiry = client.post(
         f"/api/v1/workspaces/{'b' * 32}/runners",
         json={"name": "Too long", "expires_in_days": 91},
@@ -943,6 +1237,7 @@ def test_runner_event_ingest_accepts_only_bounded_metadata_and_returns_ids() -> 
         "decision_version": 2,
         "actor_id": "d" * 64,
         "actor_role": "Approver",
+        "model_calls_delta": 3,
     }
 
     class StoreStub:
@@ -967,6 +1262,7 @@ def test_runner_event_ingest_accepts_only_bounded_metadata_and_returns_ids() -> 
     assert response.json() == {"accepted_event_ids": ["c" * 32]}
     assert store.received[0:2] == ("a" * 32, "t" * 43)
     assert store.received[2][0]["run_id"] == "run-123"
+    assert store.received[2][0]["model_calls_delta"] == 3
     assert "ticket_body" not in response.text
 
     simulated_publication = {
@@ -1067,6 +1363,7 @@ def test_persisted_non_admin_roles_can_read_workspace_but_cannot_administer_it(
     assert client.get(f"/api/v1/workspaces/{workspace_id}/runners").status_code == 200
     assert client.get(f"/api/v1/workspaces/{workspace_id}/invitations").status_code == 403
     assert client.get(f"/api/v1/workspaces/{workspace_id}/audit").status_code == 403
+    assert client.get(f"/api/v1/workspaces/{workspace_id}/audit/storage").status_code == 403
 
     denied_responses = [
         client.post(
@@ -1083,6 +1380,10 @@ def test_persisted_non_admin_roles_can_read_workspace_but_cannot_administer_it(
         client.delete(
             f"/api/v1/workspaces/{workspace_id}/invitations/{fixture['invitation_id']}"
         ),
+        client.patch(
+            f"/api/v1/workspaces/{workspace_id}/audit/retention",
+            json={"retention_days": 90},
+        ),
         client.post(
             f"/api/v1/workspaces/{workspace_id}/runners", json={"name": "Denied runner"}
         ),
@@ -1095,4 +1396,116 @@ def test_persisted_non_admin_roles_can_read_workspace_but_cannot_administer_it(
         ),
     ]
 
-    assert [response.status_code for response in denied_responses] == [403] * 7
+    assert [response.status_code for response in denied_responses] == [403] * 8
+
+
+def test_runner_event_storage_report_is_workspace_scoped_and_payload_free(
+    persisted_workspace_for_role_api_tests,
+    request: pytest.FixtureRequest,
+) -> None:
+    fixture = persisted_workspace_for_role_api_tests
+    store: PostgresControlPlaneStore = fixture["store"]
+    workspace_id = str(fixture["workspace_id"])
+    owner: Principal = fixture["owner"]
+    runner_token = secrets.token_urlsafe(32)
+    runner = store.create_runner_enrollment(
+        workspace_id,
+        owner,
+        name="Audit report runner",
+        token=runner_token,
+    )
+    store.record_runner_events(
+        str(runner["id"]),
+        runner_token,
+        [
+            {
+                "sequence": 1,
+                "event_id": "1" * 32,
+                "run_id": "private-run-id",
+                "case_id": "PRIVATE-TICKET-ID",
+                "event_type": "workflow.started",
+                "model_calls_delta": 4,
+                "occurred_at": datetime.now(UTC).isoformat(),
+            }
+        ],
+    )
+
+    other_owner = Principal(subject="test-audit-other-owner", email="other@example.test")
+    other_workspace = store.create_workspace(
+        other_owner, name="Other audit workspace", slug=f"other-{uuid4().hex[:12]}"
+    )
+    with store._connect() as connection:
+        connection.execute(
+            """INSERT INTO cp_audit_events
+               (id, workspace_id, actor_subject, event_type, target_type, target_id, occurred_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+            (
+                uuid4().hex,
+                other_workspace["id"],
+                store.audit_subject_reference(other_owner.subject),
+                "isolation.sentinel",
+                "test",
+                "other-workspace",
+                datetime.now(UTC),
+            ),
+        )
+
+    def remove_other_workspace() -> None:
+        with store._connect() as connection:
+            connection.execute(
+                "DELETE FROM cp_workspaces WHERE id=%s", (other_workspace["id"],)
+            )
+
+    request.addfinalizer(remove_other_workspace)
+    other_token = secrets.token_urlsafe(32)
+    other_runner = store.create_runner_enrollment(
+        str(other_workspace["id"]),
+        other_owner,
+        name="Other runner",
+        token=other_token,
+    )
+    store.record_runner_events(
+        str(other_runner["id"]),
+        other_token,
+        [
+            {
+                "sequence": 1,
+                "event_id": "2" * 32,
+                "run_id": "other-run-id",
+                "case_id": "OTHER-TICKET-ID",
+                "event_type": "publish.succeeded",
+                "occurred_at": datetime.now(UTC).isoformat(),
+            }
+        ],
+    )
+
+    app = create_control_plane_app(store=store)
+    app.dependency_overrides[current_principal] = lambda: owner
+    response = TestClient(app).get(
+        f"/api/v1/workspaces/{workspace_id}/audit/storage"
+    )
+
+    assert response.status_code == 200, response.text
+    audit_response = TestClient(app).get(f"/api/v1/workspaces/{workspace_id}/audit")
+    assert audit_response.status_code == 200, audit_response.text
+    runner_audit = next(
+        item for item in audit_response.json() if item.get("source") == "runner"
+    )
+    assert runner_audit["model_calls_delta"] == 4
+    report = response.json()
+    assert report["scope"] == "workspace_audit_metadata"
+    assert report["payloads_included"] is False
+    assert report["retention_policy"] == "workspace_days"
+    assert report["retention_days"] == 365
+    assert report["row_count"] == 1
+    assert report["control_plane"]["row_count"] > 0
+    assert report["control_plane"]["by_event_type"]
+    assert [item["event_type"] for item in report["by_event_type"]] == [
+        "workflow.started"
+    ]
+    assert "isolation.sentinel" not in {
+        item["event_type"] for item in report["control_plane"]["by_event_type"]
+    }
+    assert "PRIVATE-TICKET-ID" not in response.text
+    assert "private-run-id" not in response.text
+    assert "runner_id" not in report and "case_id" not in report

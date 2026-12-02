@@ -15,6 +15,7 @@ def test_mail_is_disabled_when_no_delivery_settings_are_present(monkeypatch) -> 
         "CONTROL_PLANE_SMTP_SECURITY",
         "CONTROL_PLANE_SMTP_USERNAME",
         "CONTROL_PLANE_SMTP_PASSWORD",
+        "CONTROL_PLANE_SMTP_PASSWORD_FILE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -40,6 +41,42 @@ def test_mail_configuration_requires_tls_and_a_complete_sender(monkeypatch) -> N
     monkeypatch.setenv("CONTROL_PLANE_SMTP_SECURITY", "starttls")
     monkeypatch.setenv("CONTROL_PLANE_SMTP_USERNAME", "mailer")
     with pytest.raises(invitation_delivery.InvitationDeliveryConfigurationError):
+        invitation_delivery.InvitationDeliveryConfig.from_env()
+
+
+def test_mail_password_can_be_loaded_from_a_mounted_secret_file(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("CONTROL_PLANE_PUBLIC_URL", "https://support.example")
+    monkeypatch.setenv("CONTROL_PLANE_MAIL_FROM", "support@example.test")
+    monkeypatch.setenv("CONTROL_PLANE_SMTP_HOST", "mail.example.test")
+    monkeypatch.setenv("CONTROL_PLANE_SMTP_USERNAME", "mailer")
+    secret_file = tmp_path / "smtp-password"
+    secret_file.write_text("smtp-password-from-file\n", encoding="utf-8")
+    monkeypatch.setenv("CONTROL_PLANE_SMTP_PASSWORD_FILE", str(secret_file))
+    monkeypatch.delenv("CONTROL_PLANE_SMTP_PASSWORD", raising=False)
+
+    config = invitation_delivery.InvitationDeliveryConfig.from_env()
+
+    assert config is not None
+    assert config.password == "smtp-password-from-file"
+
+
+def test_mail_password_rejects_simultaneous_value_and_file_sources(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("CONTROL_PLANE_PUBLIC_URL", "https://support.example")
+    monkeypatch.setenv("CONTROL_PLANE_MAIL_FROM", "support@example.test")
+    monkeypatch.setenv("CONTROL_PLANE_SMTP_HOST", "mail.example.test")
+    secret_file = tmp_path / "smtp-password"
+    secret_file.write_text("smtp-password-from-file", encoding="utf-8")
+    monkeypatch.setenv("CONTROL_PLANE_SMTP_PASSWORD_FILE", str(secret_file))
+    monkeypatch.setenv("CONTROL_PLANE_SMTP_PASSWORD", "smtp-password-from-env")
+
+    with pytest.raises(
+        invitation_delivery.InvitationDeliveryConfigurationError,
+        match="password source is unavailable or invalid",
+    ):
         invitation_delivery.InvitationDeliveryConfig.from_env()
 
 

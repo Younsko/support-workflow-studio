@@ -55,9 +55,10 @@ def _supported_starter_topology(
 ) -> tuple[CompiledTopology | None, str | None]:
     """Compile a supported support flow from graph edges, never list order.
 
-    V1 supports the linear starter graph and one explicit support-level agent
-    fan-out after knowledge retrieval. Every route rejoins at verification,
-    then passes the same approval and publication gates.
+    V1 supports the linear starter graph and explicit support-level routes
+    after knowledge retrieval. Multiple support levels may share an agent
+    node. Every distinct route rejoins at verification, then passes the same
+    approval and publication gates.
     """
     nodes_by_type: dict[str, list[str]] = {}
     for node in definition.nodes:
@@ -72,10 +73,10 @@ def _supported_starter_topology(
             for node_type, node_ids in nodes_by_type.items()
             if node_type != "ai.agent"
         )
-        or len(nodes_by_type.get("ai.agent", [])) not in {1, len(SUPPORT_LEVEL_ORDER)}
+        or not 1 <= len(nodes_by_type.get("ai.agent", [])) <= len(SUPPORT_LEVEL_ORDER)
     ):
         return None, (
-            "The current runner supports the starter flow with one agent or one complete N1/N2/N3/N3+ agent route."
+            "The current runner supports the starter flow with one shared agent or N1/N2/N3/N3+ routes that may share agent nodes."
         )
 
     node_id_by_type = {
@@ -97,15 +98,26 @@ def _supported_starter_topology(
     prefix_ids = tuple(node_id_by_type[node_type] for node_type in prefix_types)
     suffix_ids = tuple(node_id_by_type[node_type] for node_type in suffix_types)
 
-    if len(agent_ids) == 1:
+    if len(agent_ids) == 1 and not any(
+        edge.condition is not None for edge in definition.connections
+    ):
         expected_ids = (*prefix_ids, agent_ids[0], *suffix_ids)
-        expected_edges = {(source, target, None) for source, target in pairwise(expected_ids)}
+        sequential_edges = {
+            (source, target, None) for source, target in pairwise(expected_ids)
+        }
+        expected_edge_options = [sequential_edges]
+        if "ticket.normalize" in node_id_by_type:
+            trigger_id = node_id_by_type["ticket.trigger"]
+            triage_id = node_id_by_type["support.triage"]
+            expected_edge_options.append(
+                {*sequential_edges, (trigger_id, triage_id, None)}
+            )
         actual_edges = {
             (edge.source, edge.target, edge.condition) for edge in definition.connections
         }
         if (
             len(actual_edges) != len(definition.connections)
-            or actual_edges != expected_edges
+            or actual_edges not in expected_edge_options
         ):
             return None, "The current runner executes one linear path or a complete support-level agent route."
         return CompiledTopology(tuple(expected_ids)), None
@@ -129,16 +141,16 @@ def _supported_starter_topology(
         routes_by_level[level] = edge.target
     if (
         set(routes_by_level) != set(SUPPORT_LEVEL_ORDER)
-        or len(set(routes_by_level.values())) != len(agent_ids)
+        or set(routes_by_level.values()) != set(agent_ids)
     ):
-        return None, "The current runner requires exactly one agent for each N1, N2, N3, and N3+ route."
+        return None, "The current runner requires one route for each N1, N2, N3, and N3+ level; routes may share agent nodes."
 
     verifier_id = node_id_by_type["review.verify"]
     expected_edges = {
         (source, target, None) for source, target in pairwise(prefix_ids)
     }
     expected_edges.update(
-        (node_id, verifier_id, None) for node_id in agent_ids
+        (node_id, verifier_id, None) for node_id in set(routes_by_level.values())
     )
     expected_edges.update(
         (source, target, None) for source, target in pairwise(suffix_ids)
@@ -154,12 +166,23 @@ def _supported_starter_topology(
     actual_edges = {
         (edge.source, edge.target, edge.condition) for edge in definition.connections
     }
-    if len(actual_edges) != len(definition.connections) or actual_edges != expected_edges:
+    expected_edge_options = [expected_edges]
+    if "ticket.normalize" in node_id_by_type:
+        expected_edge_options.append(
+            {
+                *expected_edges,
+                (node_id_by_type["ticket.trigger"], node_id_by_type["support.triage"], None),
+            }
+        )
+    if (
+        len(actual_edges) != len(definition.connections)
+        or actual_edges not in expected_edge_options
+    ):
         return None, (
             "The support-level route must branch after knowledge search and rejoin at the shared verifier."
         )
-    ordered_agents = tuple(routes_by_level[level] for level in SUPPORT_LEVEL_ORDER)
-    route_nodes = tuple(zip(SUPPORT_LEVEL_ORDER, ordered_agents, strict=True))
+    ordered_agents = tuple(dict.fromkeys(routes_by_level[level] for level in SUPPORT_LEVEL_ORDER))
+    route_nodes = tuple((level, routes_by_level[level]) for level in SUPPORT_LEVEL_ORDER)
     return CompiledTopology((*prefix_ids, *ordered_agents, *suffix_ids), route_nodes), None
 
 
@@ -184,10 +207,13 @@ class ExecutionPlan:
     agent_role: str
     agent_instructions: str
     model_ref: str
+    agent_profile_ref: str
+    approval_role: str
     normalize_ticket: bool
     bindings_fingerprint: str
     synthetic_test: bool = False
     agent_routes: tuple[AgentRoute, ...] = ()
+    agent_model_profiles: tuple[tuple[str, ProviderConfig], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +222,7 @@ class AgentRoute:
     node_id: str
     role: str
     instructions: str
+    model_profile_ref: str
 
 
 def compile_published_workflow(
@@ -243,8 +270,10 @@ def compile_published_workflow(
     agents_by_id = {
         node.id: node for node in definition.nodes if node.type == "ai.agent"
     }
-    if synthetic_test and (provider.provider != "demo" or provider.live):
-        raise ExecutionPlanError("Synthetic workflow tests require the deterministic demo model provider.")
+    if synthetic_test and not provider.live and provider.provider != "demo":
+        raise ExecutionPlanError(
+            "Synthetic workflow tests require the Demo provider or a configured live model provider."
+        )
     trigger_connection = nodes["ticket.trigger"].config.get("connection_ref")
     publish_connection = nodes["itsm.publish"].config.get("connection_ref")
     operation = nodes["itsm.publish"].config.get("operation")
@@ -318,11 +347,39 @@ def compile_published_workflow(
     expected_model_ref = f"{provider.provider}:{provider.model}"
     if not provider.live and provider.provider != "demo":
         raise ExecutionPlanError("The selected model provider is not ready for workflow execution.")
+    configured_profiles: dict[str, ProviderConfig] = {"primary": provider}
+    for profile_ref, profile in (
+        ("council", ProviderConfig.council_profile()),
+        ("judge", ProviderConfig.judge_profile()),
+    ):
+        if profile is not None:
+            configured_profiles[profile_ref] = profile
+
+    def resolve_agent(agent: dict[str, object]) -> tuple[str, str]:
+        model_ref = agent.get("model_ref")
+        # Preserve published drafts created before profile references existed.
+        profile_ref = "primary" if model_ref == expected_model_ref else model_ref
+        if not isinstance(profile_ref, str) or profile_ref not in configured_profiles:
+            raise ExecutionPlanError("Workflow model binding references a profile that is not configured on this runner.")
+        if synthetic_test and profile_ref != "primary":
+            raise ExecutionPlanError(
+                "Synthetic workflow tests may use only the configured primary model profile."
+            )
+        selected_profile = configured_profiles[profile_ref]
+        if agent.get("provider") != selected_profile.provider:
+            raise ExecutionPlanError("Workflow model binding does not match its configured profile.")
+        if profile_ref != "primary" and not selected_profile.live:
+            raise ExecutionPlanError("The workflow agent model profile is not ready for execution.")
+        role = _validate_agent_binding(agent, selected_profile.provider, model_ref)
+        return role, profile_ref
+
     agent_routes: list[AgentRoute] = []
+    selected_profile_refs: set[str] = set()
     if topology.agent_routes:
         for support_level, node_id in topology.agent_routes:
             agent = agents_by_id[node_id].config
-            role = _validate_agent_binding(agent, provider.provider, expected_model_ref)
+            role, profile_ref = resolve_agent(agent)
+            selected_profile_refs.add(profile_ref)
             instructions = str(agent["instructions"]).strip()
             agent_routes.append(
                 AgentRoute(
@@ -330,18 +387,21 @@ def compile_published_workflow(
                     node_id=node_id,
                     role=role,
                     instructions=instructions,
+                    model_profile_ref=profile_ref,
                 )
             )
         default_agent_role = agent_routes[0].role
         default_agent_instructions = agent_routes[0].instructions
     else:
         agent = agents_by_id[topology.node_ids[4 if "ticket.normalize" in nodes else 3]].config
-        default_agent_role = _validate_agent_binding(
-            agent, provider.provider, expected_model_ref
-        )
+        default_agent_role, default_profile_ref = resolve_agent(agent)
+        selected_profile_refs.add(default_profile_ref)
         default_agent_instructions = str(agent["instructions"]).strip()
-    if nodes["review.human_approval"].config.get("required_role", "Approver") != "Approver":
-        raise ExecutionPlanError("The current local runtime requires the Approver review gate.")
+    if topology.agent_routes:
+        default_profile_ref = agent_routes[0].model_profile_ref
+    approval_role = str(
+        nodes["review.human_approval"].config.get("required_role", "Approver")
+    )
 
     # Bind the compiled graph to non-secret connector destinations. Credential
     # rotation remains possible, while a tenant, queue, corpus or model target
@@ -365,6 +425,14 @@ def compile_published_workflow(
             # makes a retry with a changed workspace cap require a fresh compile.
             "max_calls": provider.max_calls,
         },
+        "agent_models": {
+            profile_ref: {
+                "provider": configured_profiles[profile_ref].provider,
+                "model": configured_profiles[profile_ref].model,
+                "base_url": configured_profiles[profile_ref].base_url.rstrip("/"),
+            }
+            for profile_ref in sorted(selected_profile_refs)
+        },
     }
     bindings_fingerprint = hashlib.sha256(
         json.dumps(binding_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -379,10 +447,16 @@ def compile_published_workflow(
         agent_role=default_agent_role,
         agent_instructions=default_agent_instructions,
         model_ref=expected_model_ref,
+        agent_profile_ref=default_profile_ref,
+        approval_role=approval_role,
         normalize_ticket="ticket.normalize" in nodes,
         bindings_fingerprint=bindings_fingerprint,
         synthetic_test=synthetic_test,
         agent_routes=tuple(agent_routes),
+        agent_model_profiles=tuple(
+            (profile_ref, configured_profiles[profile_ref])
+            for profile_ref in sorted(selected_profile_refs)
+        ),
     )
 
 

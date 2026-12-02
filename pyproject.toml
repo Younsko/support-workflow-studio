@@ -19,6 +19,7 @@ dependencies = [
 dev = ["pytest>=8,<9", "pytest-asyncio>=0.24,<1", "ruff>=0.6,<1"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 control-plane = ["PyJWT[crypto]>=2.10,<3"]
+private-review = ["cryptography>=44"]
 
 [tool.setuptools]
 package-dir = {"" = "backend"}

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
+
+import pytest
 from app import main, runner_auth
 from app.schemas import CaseRecord
 from app.servicenow import ServiceNowConfig
+from app.store import LocalStore
 from fastapi.testclient import TestClient
 
 CLIENT_SECRET = "synthetic-servicenow-oauth-secret"
@@ -142,6 +147,37 @@ def test_service_now_sync_is_operator_gated_and_private_mode_fails_before_adapte
 
     assert response.status_code == 403
     assert "disabled while PRIVATE_LOCAL_MODE" in response.text
+
+
+def test_service_now_manual_sync_returns_conflict_when_another_runner_owns_queue(
+    monkeypatch, tmp_path
+) -> None:
+    store = LocalStore(tmp_path / "servicenow-sync-lease.sqlite3")
+    competing_runner = LocalStore(tmp_path / "servicenow-sync-lease.sqlite3")
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "_private_local_mode_enabled", lambda: False)
+    monkeypatch.setenv("SERVICENOW_BASE_URL", "https://example.service-now.com")
+    monkeypatch.setenv("SERVICENOW_CLIENT_ID", "synthetic-client-id")
+    monkeypatch.setenv("SERVICENOW_CLIENT_SECRET", CLIENT_SECRET)
+    monkeypatch.setenv("SERVICENOW_ASSIGNMENT_GROUP_SYS_ID", GROUP_ID)
+
+    class ForbiddenAdapter:
+        def __init__(self, _config: ServiceNowConfig) -> None:
+            raise AssertionError("the losing runner must not issue a duplicate queue read")
+
+    monkeypatch.setattr(main, "ServiceNowAdapter", ForbiddenAdapter)
+    claimed = competing_runner.claim_manual_itsm_sync(
+        provider_id="servicenow",
+        lease_owner="other-runner",
+        now=datetime.now(UTC),
+    )
+    assert claimed["state"] == "acquired"
+
+    with pytest.raises(main.HTTPException) as raised:
+        asyncio.run(main.sync_servicenow_queue())
+
+    assert raised.value.status_code == 409
+    assert "already running" in str(raised.value.detail)
 
 
 def test_service_now_sync_stores_only_normalized_read_results(monkeypatch) -> None:

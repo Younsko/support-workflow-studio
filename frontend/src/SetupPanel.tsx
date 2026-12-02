@@ -26,6 +26,7 @@ type SetupValues = {
   confluence_api_token_managed_by_file: boolean
   confluence_ticket_search_allowed: boolean
   auto_triage_new_tickets: boolean
+  auto_triage_workflow_id: string
   poll_interval_seconds: number
   max_auto_triage_per_poll: number
   n1_keywords: string
@@ -34,12 +35,16 @@ type SetupValues = {
   model_provider: string
   model_name: string
   model_base_url: string
+  ollama_compose_endpoint_enabled: boolean
   max_model_calls_per_run: number
   max_model_calls_per_day: number
+  max_model_input_bytes: number
+  max_model_output_tokens: number
   workspace_model_usage: { available: boolean; utc_day: string; reserved: number; limit: number; remaining: number }
   model_api_key_configured: boolean
   model_api_key_managed_by_file: boolean
   external_model_disclosure_accepted: boolean
+  secondary_model_profiles: SecondaryModelProfile[]
   private_local_mode: boolean
   control_plane_api_url: string
   runner_id: string
@@ -49,8 +54,21 @@ type SetupValues = {
   runner_heartbeat: { enabled: boolean; status: string; last_success_at: string | null; last_error: string | null }
   runner_audit_dispatch: { enabled: boolean; status: string; last_success_at: string | null; claimed: number; delivered: number; released: number; paused: number; last_error: string | null }
   runner_audit_outbox: { pending: number; leased: number; delivered: number; paused: number; available: boolean }
+  configuration_audit_available: boolean
+  configuration_audit_events: ConfigurationAuditEvent[]
 }
+type SecondaryModelProfile = {
+  id: 'council' | 'judge'
+  provider: string
+  model: string
+  base_url: string
+  api_key_configured: boolean
+  api_key_managed_by_file: boolean
+  external_ticket_disclosure_accepted: boolean
+}
+type ConfigurationAuditEvent = { event_id: string; occurred_at: string; changed_scopes: string[]; actor_id?: string; actor_role?: string }
 type JiraOption = { id: string; name: string; key?: string }
+type WorkflowOption = { id: string; name: string; published_version: number | null }
 type ServiceNowGroup = { id: string; name: string }
 type ReadinessCheck = { id: string; label_key: string; ready: boolean; detail_key: string }
 type SetupReadiness = { checks: ReadinessCheck[]; can_activate_auto_intake: boolean; auto_intake_enabled: boolean }
@@ -93,17 +111,23 @@ const emptySetup: SetupValues = {
   confluence_base_url: '', confluence_email: '', confluence_space_keys: '',
   confluence_api_token_configured: false, confluence_api_token_managed_by_file: false, confluence_ticket_search_allowed: false,
   auto_triage_new_tickets: false,
+  auto_triage_workflow_id: '',
   poll_interval_seconds: 60, max_auto_triage_per_poll: 5,
   n1_keywords: '', n3_plus_keywords: '', n3_keywords: '', model_provider: 'demo',
-  model_name: 'Synthetic workflow model', model_base_url: '', max_model_calls_per_run: 24, max_model_calls_per_day: 500,
+  model_name: 'Synthetic workflow model', model_base_url: '', ollama_compose_endpoint_enabled: false, max_model_calls_per_run: 24, max_model_calls_per_day: 500, max_model_input_bytes: 65536, max_model_output_tokens: 2048,
   workspace_model_usage: { available: false, utc_day: '', reserved: 0, limit: 500, remaining: 0 }, model_api_key_configured: false, model_api_key_managed_by_file: false,
   external_model_disclosure_accepted: false, private_local_mode: false,
+  secondary_model_profiles: [
+    { id: 'council', provider: '', model: '', base_url: '', api_key_configured: false, api_key_managed_by_file: false, external_ticket_disclosure_accepted: false },
+    { id: 'judge', provider: '', model: '', base_url: '', api_key_configured: false, api_key_managed_by_file: false, external_ticket_disclosure_accepted: false },
+  ],
   control_plane_api_url: '', runner_id: '', runner_heartbeat_token_configured: false,
   runner_heartbeat_interval_seconds: 60,
   private_run_checkpoint_retention_hours: 24,
   runner_heartbeat: { enabled: false, status: 'not_configured', last_success_at: null, last_error: null },
   runner_audit_dispatch: { enabled: false, status: 'not_configured', last_success_at: null, claimed: 0, delivered: 0, released: 0, paused: 0, last_error: null },
   runner_audit_outbox: { pending: 0, leased: 0, delivered: 0, paused: 0, available: true },
+  configuration_audit_available: false, configuration_audit_events: [],
 }
 
 function modelKeyTarget(provider: string, baseUrl: string) {
@@ -132,10 +156,14 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
   const t = (value: string) => translate(locale, value)
   const [values, setValues] = useState<SetupValues>(emptySetup)
   const [readiness, setReadiness] = useState<SetupReadiness | null>(null)
+  const [workflowOptions, setWorkflowOptions] = useState<WorkflowOption[]>([])
   const [refreshingReadiness, setRefreshingReadiness] = useState(false)
   const [savedModelTarget, setSavedModelTarget] = useState('')
   const [token, setToken] = useState('')
   const [modelKey, setModelKey] = useState('')
+  const [secondaryModelKeys, setSecondaryModelKeys] = useState<Record<string, string>>({ council: '', judge: '' })
+  const [checkingSecondaryProfiles, setCheckingSecondaryProfiles] = useState<Record<string, boolean>>({ council: false, judge: false })
+  const [secondaryModelCheckMessages, setSecondaryModelCheckMessages] = useState<Record<string, string>>({ council: '', judge: '' })
   const [confluenceToken, setConfluenceToken] = useState('')
   const [serviceNowSecret, setServiceNowSecret] = useState('')
   const [runnerHeartbeatToken, setRunnerHeartbeatToken] = useState('')
@@ -191,6 +219,7 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
       .catch((reason: Error) => setError(t(reason.message)))
       .finally(() => setLoading(false))
     request<SetupReadiness>('/setup/readiness').then(setReadiness).catch(() => setReadiness(null))
+    request<WorkflowOption[]>('/v1/workflows').then(setWorkflowOptions).catch(() => setWorkflowOptions([]))
     request<RetentionPolicy>('/retention/policy').then((policy) => {
       setRetentionPolicy(policy)
       setRetentionDaysDraft(policy.retention_days === null ? '' : String(policy.retention_days))
@@ -269,6 +298,30 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
       setModelCheckMessage('')
       setModelCheckFingerprint('')
     }
+  }
+
+  function updateSecondaryProfile(profileId: SecondaryModelProfile['id'], patch: Partial<SecondaryModelProfile>) {
+    const destinationChanged = patch.provider !== undefined || patch.base_url !== undefined
+    const modelChanged = patch.model !== undefined
+    setValues((current) => ({
+      ...current,
+      secondary_model_profiles: current.secondary_model_profiles.map((profile) => profile.id === profileId
+        ? {
+          ...profile,
+          ...patch,
+          api_key_configured: destinationChanged ? false : profile.api_key_configured,
+          external_ticket_disclosure_accepted: destinationChanged
+            ? false : patch.external_ticket_disclosure_accepted ?? profile.external_ticket_disclosure_accepted,
+        }
+        : profile),
+    }))
+    if (destinationChanged) {
+      setSecondaryModelKeys((current) => ({ ...current, [profileId]: '' }))
+    }
+    if (destinationChanged || modelChanged) {
+      setSecondaryModelCheckMessages((current) => ({ ...current, [profileId]: '' }))
+    }
+    setResult('')
   }
 
   function discoveryBody(serviceDeskId = values.jira_service_desk_id) {
@@ -417,14 +470,54 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
     } finally { setCheckingModel(false) }
   }
 
+  async function checkSecondaryModelConnection(profile: SecondaryModelProfile) {
+    setCheckingSecondaryProfiles((current) => ({ ...current, [profile.id]: true }))
+    setSecondaryModelCheckMessages((current) => ({ ...current, [profile.id]: '' }))
+    setError('')
+    try {
+      const check = await request<{ status: string; endpoint_reachable: boolean; model_available: boolean; inference_sent: boolean; ticket_content_sent: boolean }>('/setup/model-profile/check', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: profile.id,
+          provider: profile.provider,
+          model: profile.model,
+          base_url: profile.base_url,
+          api_key: secondaryModelKeys[profile.id] || '',
+        }),
+      })
+      const statusLabel: Record<string, string> = {
+        ready: 'Model check ready', not_configured: 'Model check not configured',
+        credentials_rejected: 'Model check credentials rejected', model_unavailable: 'Model check model unavailable',
+        unreachable: 'Model check endpoint unreachable', misconfigured: 'Model check configuration invalid',
+        provider_error: 'Model check provider error', invalid_response: 'Model check invalid response',
+        not_supported: 'Model check unsupported provider',
+      }
+      setSecondaryModelCheckMessages((current) => ({
+        ...current,
+        [profile.id]: `${t(statusLabel[check.status] || 'Model check failed')} · ${t('No prompt or ticket content was sent')}`,
+      }))
+    } catch (reason) {
+      setSecondaryModelCheckMessages((current) => ({
+        ...current,
+        [profile.id]: reason instanceof Error ? t(reason.message) : t('Model connection check failed'),
+      }))
+    } finally {
+      setCheckingSecondaryProfiles((current) => ({ ...current, [profile.id]: false }))
+    }
+  }
+
   async function save(event?: FormEvent, continueToWorkflow = false) {
     event?.preventDefault()
     if (currentStep < 5 && !continueToWorkflow) return
     setSaving(true); setError(''); setResult('')
     try {
-      const outcome = await request<{ jira_connected: boolean; jira_queue_sample_count: number; servicenow_connected: boolean; knowledge: { mode: string; available: boolean; source_count: number }; model_provider: string; model_name: string; max_model_calls_per_day: number; workspace_model_usage: SetupValues['workspace_model_usage']; runner_heartbeat: SetupValues['runner_heartbeat']; runner_audit_dispatch: SetupValues['runner_audit_dispatch']; readiness?: SetupReadiness }>('/setup', {
+      const outcome = await request<{ jira_connected: boolean; jira_queue_sample_count: number; servicenow_connected: boolean; knowledge: { mode: string; available: boolean; source_count: number }; model_provider: string; model_name: string; secondary_model_profiles: SecondaryModelProfile[]; max_model_calls_per_day: number; max_model_input_bytes: number; workspace_model_usage: SetupValues['workspace_model_usage']; runner_heartbeat: SetupValues['runner_heartbeat']; runner_audit_dispatch: SetupValues['runner_audit_dispatch']; configuration_audit_recorded: boolean; configuration_audit_available: boolean; configuration_audit_event: ConfigurationAuditEvent | null; readiness?: SetupReadiness }>('/setup', {
         method: 'PUT',
-        body: JSON.stringify({ ...values, jira_api_token: token, servicenow_client_secret: serviceNowSecret, confluence_api_token: confluenceToken, model_api_key: modelKey, clear_model_api_key: clearModelKey, runner_heartbeat_token: runnerHeartbeatToken, clear_runner_heartbeat_token: clearRunnerHeartbeatToken }),
+        body: JSON.stringify({ ...values, secondary_model_profiles: values.secondary_model_profiles.map((profile) => ({
+          id: profile.id, provider: profile.provider, model: profile.model, base_url: profile.base_url,
+          api_key: secondaryModelKeys[profile.id] || '', clear_api_key: false,
+          external_ticket_disclosure_accepted: profile.external_ticket_disclosure_accepted,
+        })), jira_api_token: token, servicenow_client_secret: serviceNowSecret, confluence_api_token: confluenceToken, model_api_key: modelKey, clear_model_api_key: clearModelKey, runner_heartbeat_token: runnerHeartbeatToken, clear_runner_heartbeat_token: clearRunnerHeartbeatToken }),
       })
       setValues((current) => ({
         ...current,
@@ -432,17 +525,24 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
         servicenow_client_secret_configured: current.servicenow_client_secret_configured || current.servicenow_client_secret_managed_by_file || (outcome.servicenow_connected && Boolean(serviceNowSecret)),
         confluence_api_token_configured: current.confluence_api_token_configured || current.confluence_api_token_managed_by_file || Boolean(confluenceToken),
         model_api_key_configured: current.model_api_key_managed_by_file || (clearModelKey ? false : current.model_api_key_configured || Boolean(modelKey)),
+        secondary_model_profiles: outcome.secondary_model_profiles,
         max_model_calls_per_day: outcome.max_model_calls_per_day,
+        max_model_input_bytes: outcome.max_model_input_bytes,
         workspace_model_usage: outcome.workspace_model_usage,
         runner_heartbeat_token_configured: clearRunnerHeartbeatToken ? false : current.runner_heartbeat_token_configured || Boolean(runnerHeartbeatToken),
         runner_heartbeat: outcome.runner_heartbeat,
         runner_audit_dispatch: outcome.runner_audit_dispatch,
+        configuration_audit_available: outcome.configuration_audit_available,
+        configuration_audit_events: outcome.configuration_audit_event
+          ? [outcome.configuration_audit_event, ...current.configuration_audit_events].slice(0, 20)
+          : current.configuration_audit_events,
       }))
       if (outcome.readiness) setReadiness(outcome.readiness)
       else await refreshReadiness()
       setSavedModelTarget(modelKeyTarget(outcome.model_provider, values.model_base_url))
       setToken('')
       setModelKey('')
+      setSecondaryModelKeys({ council: '', judge: '' })
       setConfluenceToken('')
       setServiceNowSecret('')
       setRunnerHeartbeatToken('')
@@ -453,16 +553,21 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
         : `Model settings saved for ${outcome.model_provider} · ${outcome.model_name}. No model request was sent.`
       const runnerSummary = outcome.runner_heartbeat.status === 'healthy'
         ? t('Runner connected to the workspace control plane.')
+        : outcome.runner_heartbeat.status === 'coordinated'
+          ? t('Runner heartbeat is coordinated by another worker.')
         : outcome.runner_heartbeat.status === 'not_configured'
           ? t('No runner heartbeat is configured.')
           : outcome.runner_heartbeat.last_error || t('Runner heartbeat is not available yet.')
-      setResult(outcome.jira_connected
+      const auditNotice = outcome.configuration_audit_recorded
+        ? ''
+        : ` ${t('Configuration was saved, but its audit record could not be written.')}`
+      setResult((outcome.jira_connected
         ? locale === 'fr'
           ? `File Jira vérifiée (${outcome.jira_queue_sample_count} ticket${outcome.jira_queue_sample_count === 1 ? '' : 's'} d’exemple). ${outcome.knowledge.mode === 'confluence' && outcome.knowledge.available ? 'Confluence configuré ; les termes minimisés seront envoyés lors du triage.' : outcome.knowledge.mode === 'local' && outcome.knowledge.available ? `${outcome.knowledge.source_count} sources locales approuvées prêtes.` : 'Configurez une source documentaire locale approuvée ou Confluence avant le triage Jira.'} ${modelSummary} ${runnerSummary}`
           : `Jira queue verified (${outcome.jira_queue_sample_count} sample ticket${outcome.jira_queue_sample_count === 1 ? '' : 's'}). ${outcome.knowledge.mode === 'confluence' && outcome.knowledge.available ? 'Confluence configured; minimized terms will be sent during triage.' : outcome.knowledge.mode === 'local' && outcome.knowledge.available ? `${outcome.knowledge.source_count} approved local sources ready.` : 'Configure an approved local source or Confluence before Jira triage.'} ${modelSummary} ${runnerSummary}`
         : outcome.servicenow_connected
           ? `${t('ServiceNow is connected in read-only mode.')} ${modelSummary} ${runnerSummary}`
-          : `${t('Local settings saved.') } ${modelSummary} ${runnerSummary}`)
+          : `${t('Local settings saved.') } ${modelSummary} ${runnerSummary}`) + auditNotice)
       onSaved()
       if (continueToWorkflow && onOpenWorkflows) {
         onClose()
@@ -475,7 +580,7 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
 
   const setField = (key: keyof SetupValues) => (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const raw = event.currentTarget.type === 'checkbox' ? (event.currentTarget as HTMLInputElement).checked : event.currentTarget.value
-    if (key === 'poll_interval_seconds' || key === 'max_auto_triage_per_poll' || key === 'runner_heartbeat_interval_seconds' || key === 'private_run_checkpoint_retention_hours' || key === 'max_model_calls_per_run' || key === 'max_model_calls_per_day') update(key, Number(raw) as never)
+    if (key === 'poll_interval_seconds' || key === 'max_auto_triage_per_poll' || key === 'runner_heartbeat_interval_seconds' || key === 'private_run_checkpoint_retention_hours' || key === 'max_model_calls_per_run' || key === 'max_model_calls_per_day' || key === 'max_model_input_bytes' || key === 'max_model_output_tokens') update(key, Number(raw) as never)
     else update(key, raw as never)
   }
   const savedKeyMatchesTarget = savedModelTarget === modelKeyTarget(values.model_provider, values.model_base_url)
@@ -487,7 +592,7 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
     if (index === 1) return readinessById.get('approved_knowledge') === true || (!values.knowledge_dir && values.knowledge_provider === 'local')
     if (index === 2) return readinessById.get('model_provider') === true || modelCheckIsCurrent || values.model_provider === 'demo'
     if (index === 3) return Boolean(values.n1_keywords.trim() || values.n3_keywords.trim() || values.n3_plus_keywords.trim())
-    if (index === 4) return !values.control_plane_api_url || values.runner_heartbeat.status === 'healthy'
+    if (index === 4) return !values.control_plane_api_url || ['healthy', 'coordinated'].includes(values.runner_heartbeat.status)
     return readinessById.get('jira_queue') === true && readinessById.get('approved_knowledge') === true && readinessById.get('model_provider') === true && readinessById.get('published_workflow_test') === true
   }
   const completedSetupSteps = stepTitles.filter((_, index) => setupStepComplete(index)).length
@@ -589,12 +694,16 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
                 <option value="ollama-local">{t('Ollama · this machine')}</option>
               </select></label>
               <label>{t('Model name')}<input value={values.model_name} onChange={setField('model_name')} placeholder={values.model_provider === 'demo' ? t('Synthetic workflow model') : t('Provider model identifier')} /></label>
-              <label>{t('Maximum model calls per workflow run')}<input type="number" min={1} max={40} value={values.max_model_calls_per_run} onChange={setField('max_model_calls_per_run')} /></label>
-              <small className="setup-help">{t('Hard limit for logical model calls across draft preparation and human edit reviews. Providers may retry an outbound request; token totals and charges are not measured here.')}</small>
-              <label>{t('Maximum model calls per workspace day (UTC)')}<input type="number" min={1} max={10000} value={values.max_model_calls_per_day} onChange={setField('max_model_calls_per_day')} /></label>
-              <small className="setup-help">{t('Daily workspace cap counts logical calls before sending them. A reserved call can be consumed if the runner stops before the provider receives it; provider retries and token charges are not measured.')}</small>
-              <div className="setup-notice subtle-notice" role="status">{values.workspace_model_usage.available ? <>{t('Workspace model calls reserved today')}: {values.workspace_model_usage.reserved} / {values.workspace_model_usage.limit} ({t('UTC')})</> : t('Workspace model usage is unavailable while runner storage is not ready.')}</div>
-              {(values.model_provider === 'openai-compatible' || values.model_provider === 'ollama-local') && <label>{t('API base URL')}<input value={values.model_base_url} onChange={(event) => { if (event.target.value !== values.model_base_url) { update('external_model_disclosure_accepted', false); setModelKey('') } setField('model_base_url')(event) }} placeholder={values.model_provider === 'ollama-local' ? 'http://127.0.0.1:11434' : 'https://api.groq.com/openai/v1'} /></label>}
+              <label>{t('Maximum generated tokens per request')}<input type="number" min={128} max={2048} step={64} value={values.max_model_output_tokens} onChange={setField('max_model_output_tokens')} /></label>
+              <small className="setup-help">{t('Caps the generated response for each model request. Lower values can reduce provider usage, but may truncate a draft or review.')}</small>
+              <label>{t('Maximum prompt content per model request (bytes)')}<input type="number" min={4096} max={524288} step={4096} value={values.max_model_input_bytes} onChange={setField('max_model_input_bytes')} /></label>
+              <small className="setup-help">{t('Hard limit on the UTF-8 size of system instructions, ticket text, and retrieved evidence sent in a single provider request. Oversized prompts are rejected before sending. This is a size limit, not an exact token or cost estimate.')}</small>
+              <label>{t('Maximum provider request attempts per workflow run')}<input type="number" min={1} max={40} value={values.max_model_calls_per_run} onChange={setField('max_model_calls_per_run')} /></label>
+              <small className="setup-help">{t('Hard limit for provider request attempts across draft preparation and human edit reviews, including bounded retries. Exact token totals and provider charges are not measured here.')}</small>
+              <label>{t('Maximum provider request attempts per workspace day (UTC)')}<input type="number" min={1} max={10000} value={values.max_model_calls_per_day} onChange={setField('max_model_calls_per_day')} /></label>
+              <small className="setup-help">{t('Daily workspace cap counts each provider request attempt, including bounded retries. A reservation can be consumed if the runner stops before sending it; token charges are not measured.')}</small>
+              <div className="setup-notice subtle-notice" role="status">{values.workspace_model_usage.available ? <>{t('Workspace provider request attempts reserved today')}: {values.workspace_model_usage.reserved} / {values.workspace_model_usage.limit} ({t('UTC')})</> : t('Workspace model usage is unavailable while runner storage is not ready.')}</div>
+              {(values.model_provider === 'openai-compatible' || values.model_provider === 'ollama-local') && <label>{t('API base URL')}<input value={values.model_base_url} onChange={(event) => { if (event.target.value !== values.model_base_url) { update('external_model_disclosure_accepted', false); setModelKey('') } setField('model_base_url')(event) }} placeholder={values.model_provider === 'ollama-local' ? (values.ollama_compose_endpoint_enabled ? 'http://127.0.0.1:11434 or http://ollama:11434' : 'http://127.0.0.1:11434') : 'https://api.groq.com/openai/v1'} /></label>}
               {(values.model_provider === 'openai-compatible' || values.model_provider === 'anthropic') && <>
                 <label>{t('Model API key')}<input disabled={values.model_api_key_managed_by_file} type="password" value={modelKey} onChange={(event) => { setModelKey(event.target.value); setClearModelKey(false); setModelCheckMessage(''); setModelCheckFingerprint(''); setResult('') }} placeholder={values.model_api_key_configured && savedKeyMatchesTarget ? t('Saved locally — leave blank to keep') : t('Enter a key for this provider and endpoint')} autoComplete="new-password" />{values.model_api_key_managed_by_file && <small className="setup-help">{t('Managed by deployment. This credential is configured by the deployment and cannot be changed here.')}</small>}</label>
                 {values.model_api_key_configured && <>
@@ -604,11 +713,36 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
                 <label className="setup-checkbox"><input type="checkbox" checked={values.external_model_disclosure_accepted} onChange={(event) => update('external_model_disclosure_accepted', event.target.checked)} /> {t('I understand that the selected external model provider will receive ticket content needed for a run')}</label>
                 <div className="setup-notice"><CircleAlert size={15} /> {t('Live requests are not sent while saving. The selected external model receives ticket content when you start a workflow or ask it to review a human edit; review provider terms and data policy first.')}</div>
               </>}
-              {values.model_provider === 'ollama-local' && <div className="setup-notice subtle-notice"><ShieldCheck size={15} /> {t('Only a loopback Ollama URL is accepted. Ticket content stays on this machine when the runtime uses this local provider.')}</div>}
+              {values.model_provider === 'ollama-local' && <div className="setup-notice subtle-notice"><ShieldCheck size={15} /> {t(values.ollama_compose_endpoint_enabled ? 'Ollama accepts loopback or the private Compose service at ollama:11434. Ticket content stays on this host and is sent only to that configured local model.' : 'Only a loopback Ollama URL is accepted. Ticket content stays on this machine when the runtime uses this local provider.')}</div>}
               {values.model_provider === 'demo' && <div className="setup-notice subtle-notice"><ShieldCheck size={15} /> {t('Demo mode uses synthetic responses and does not call an external model.')}</div>}
               <div className="setup-discovery-actions"><button className="setup-discover-button" type="button" onClick={() => void checkModelConnection()} disabled={checkingModel || (values.private_local_mode && !['demo', 'ollama-local'].includes(values.model_provider))}>{checkingModel ? t('Checking model…') : t('Check model connection')}</button>{modelCheckMessage && <span className="setup-inline-status" role="status">{modelCheckMessage}</span>}</div>
               <small className="setup-help">{t('The connection check sends the model name and, for a remote provider, its API key to that provider. It uses an availability request only; no prompt or ticket content is sent and no inference runs.')}</small>
               <small className="setup-help">{t('API keys are written to this machine’s ignored .env file and are never returned to the browser. This local setup is not the hosted runner secret store.')}</small>
+              <h4>{t('Optional review models')}</h4>
+              <p className="setup-help">{t('Configure separate models for the council and independent judge. Each remote model receives ticket content when its review step runs.')}</p>
+              {values.secondary_model_profiles.map((profile) => <div className="setup-secondary-profile" key={profile.id}>
+                <h4>{t(profile.id === 'council' ? 'Council review' : 'Independent judge')}</h4>
+                <div className="setup-two">
+                  <label>{t('Provider')}<select value={profile.provider} disabled={values.private_local_mode || profile.api_key_managed_by_file} onChange={(event) => updateSecondaryProfile(profile.id, { provider: event.target.value, base_url: event.target.value === 'anthropic' ? '' : profile.base_url })}>
+                    <option value="">{t('Not configured')}</option>
+                    <option value="openai-compatible">{t('OpenAI-compatible API')}</option>
+                    <option value="anthropic">{t('Anthropic API')}</option>
+                  </select></label>
+                  <label>{t('Model name')}<input value={profile.model} disabled={values.private_local_mode || profile.api_key_managed_by_file} onChange={(event) => updateSecondaryProfile(profile.id, { model: event.target.value })} placeholder={t('Provider model identifier')} /></label>
+                </div>
+                {profile.provider === 'openai-compatible' && <label>{t('API base URL')}<input value={profile.base_url} disabled={values.private_local_mode || profile.api_key_managed_by_file} onChange={(event) => updateSecondaryProfile(profile.id, { base_url: event.target.value })} placeholder="https://api.groq.com/openai/v1" /></label>}
+                {profile.provider && <>
+                  <label>{t('Model API key')}<input type="password" value={secondaryModelKeys[profile.id]} disabled={values.private_local_mode || profile.api_key_managed_by_file} onChange={(event) => { setSecondaryModelKeys((current) => ({ ...current, [profile.id]: event.target.value })); setSecondaryModelCheckMessages((current) => ({ ...current, [profile.id]: '' })) }} placeholder={profile.api_key_configured ? t('Saved locally — leave blank to keep') : t('Enter a key for this provider and endpoint')} autoComplete="new-password" /></label>
+                  {profile.api_key_managed_by_file && <small className="setup-help">{t('Managed by deployment. This credential is configured by the deployment and cannot be changed here.')}</small>}
+                  <div className="setup-discovery-actions"><button className="setup-discover-button" type="button" onClick={() => void checkSecondaryModelConnection(profile)} disabled={values.private_local_mode || checkingSecondaryProfiles[profile.id] || !profile.model || (!profile.api_key_configured && !profile.api_key_managed_by_file && !secondaryModelKeys[profile.id])}>{checkingSecondaryProfiles[profile.id] ? t('Checking model…') : t('Check model connection')}</button>{secondaryModelCheckMessages[profile.id] && <span className="setup-inline-status" role="status">{secondaryModelCheckMessages[profile.id]}</span>}</div>
+                  <small className="setup-help">{t('This check sends the model name and API key to the provider for an availability request only. It sends no prompt or ticket content and does not run inference.')}</small>
+                  <label className="setup-checkbox"><input type="checkbox" checked={profile.external_ticket_disclosure_accepted} disabled={values.private_local_mode} onChange={(event) => updateSecondaryProfile(profile.id, { external_ticket_disclosure_accepted: event.target.checked })} /> {t('I understand that this review model provider will receive ticket content')}</label>
+                  <div className="setup-notice subtle-notice"><CircleAlert size={15} /> {t('Saving only stores the profile locally. The model is contacted only when its review step runs.')}</div>
+                </>}
+                {profile.api_key_managed_by_file && <small className="setup-help">{t('This profile is managed by deployment configuration.')}</small>}
+                {(profile.provider || profile.model || profile.api_key_configured) && !profile.api_key_managed_by_file && <button className="setup-manual-toggle" type="button" onClick={() => { updateSecondaryProfile(profile.id, { provider: '', model: '', base_url: '', external_ticket_disclosure_accepted: false }); setSecondaryModelKeys((current) => ({ ...current, [profile.id]: '' })) }}>{t('Remove profile')}</button>}
+              </div>)}
+              {values.private_local_mode && <small className="setup-help">{t('Secondary remote review models are disabled in private local mode.')}</small>}
             </section>}
             {currentStep === 3 && <section className="setup-card setup-rules"><div className="setup-card-title"><span>04</span><div><h3>{t('Triage and escalation rules')}</h3><p>{t('Add comma-separated phrases to the built-in signals; matches set a provisional tier. Other tickets default to N2 investigation.')}</p></div></div>
               <label>{t('N1 · documented how-to or routine support')}<textarea rows={2} value={values.n1_keywords} onChange={setField('n1_keywords')} placeholder="how do i, how to, password reset, setup instructions, where can i" /></label>
@@ -616,6 +750,11 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
               <label>{t('N3 · recurring or engineering review')}<textarea rows={3} value={values.n3_keywords} onChange={setField('n3_keywords')} placeholder="repeated, recurring, multiple users, regression, crash, bug" /></label>
               <div className="setup-notice subtle-notice"><CircleAlert size={15} /> {t('Rules are advisory classification. They do not trigger remediation or skip human review.')}</div>
               <h4>{t('Automatic intake')}</h4>
+              <label>{t('Workflow for automatic intake')}<select value={values.auto_triage_workflow_id} onChange={(event) => { setValues((current) => ({ ...current, auto_triage_workflow_id: event.target.value })); setResult('') }}>
+                <option value="">{t('Choose a published workflow')}</option>
+                {workflowOptions.filter((workflow) => workflow.published_version !== null).map((workflow) => <option key={workflow.id} value={workflow.id}>{workflow.name} · v{workflow.published_version}</option>)}
+              </select></label>
+              {!workflowOptions.some((workflow) => workflow.published_version !== null) && <small className="setup-help">{t('Publish a supported workflow before selecting it for automatic intake.')}</small>}
               <div className="setup-readiness" aria-live="polite">
                 <div className="setup-readiness-heading"><strong>{t('Activation readiness')}</strong><button className="setup-manual-toggle" type="button" onClick={() => void refreshReadiness()} disabled={refreshingReadiness}>{refreshingReadiness ? t('Refreshing…') : t('Refresh checks')}</button></div>
                 {readiness ? <ul>{readiness.checks.map((check) => <li key={check.id} className={check.ready ? 'ready' : 'pending'}><span aria-hidden="true">{check.ready ? '✓' : '○'}</span><div><strong>{t(check.label_key)}</strong><small>{t(check.detail_key)}</small>{!check.ready && check.id !== 'published_workflow_test' && <button className="setup-readiness-action" type="button" onClick={() => setCurrentStep(check.id === 'jira_queue' ? 0 : check.id === 'approved_knowledge' ? 1 : 2)}>{t(check.id === 'jira_queue' ? 'Review ticket source' : check.id === 'approved_knowledge' ? 'Review knowledge source' : 'Review model provider')}</button>}{!check.ready && check.id === 'published_workflow_test' && onOpenWorkflows && <button className="setup-readiness-action" type="button" disabled={saving} onClick={() => void save(undefined, true)}>{saving ? t('Saving settings…') : t('Save settings and open workflow canvas')}</button>}</div></li>)}</ul> : <p>{t('Readiness checks are unavailable. Refresh them before enabling automatic intake.')}</p>}
@@ -674,6 +813,18 @@ export default function SetupPanel({ onClose, onSaved, onOpenWorkflows, locale =
                 <div><dt>{t('Triage and escalation rules')}</dt><dd>{configuredRuleCount ? `${configuredRuleCount} ${t('Rules configured')}` : t('No custom phrases')}</dd></div>
                 <div><dt>{t('Runner connection')}</dt><dd>{values.runner_heartbeat_token_configured && !clearRunnerHeartbeatToken || Boolean(runnerHeartbeatToken) ? t(values.runner_heartbeat.status) : t('Not connected')}</dd></div>
               </dl>
+              <section className="retention-policy-history" aria-label={t('Recent configuration changes')}>
+                <strong>{t('Recent configuration changes')}</strong>
+                <p className="setup-help">{t('Only changed connection and policy categories are stored; credentials and setting values are never included.')}</p>
+                {!values.configuration_audit_available
+                  ? <p className="setup-help" role="status">{t('Configuration audit is not available in the current runner storage.')}</p>
+                  : values.configuration_audit_events.length === 0
+                    ? <p className="setup-help">{t('No saved configuration changes.')}</p>
+                    : <ul>{values.configuration_audit_events.map((event) => <li key={event.event_id}>
+                      <span>{event.changed_scopes.map((scope) => t(scope)).join(' · ')}{event.actor_role ? ` · ${t(event.actor_role)}` : ` · ${t('Local operator')}`}</span>
+                      <time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleString(locale)}</time>
+                    </li>)}</ul>}
+              </section>
               <div className="setup-notice"><ShieldCheck size={15} /> {t('This local prototype saves setup values to its local .env file. External model calls happen when you start a workflow or ask the model to review a human edit.')}</div>
               {readiness && <div className="setup-readiness-summary" role="status">{readiness.can_activate_auto_intake ? t('Automatic intake prerequisites are satisfied.') : t('Automatic intake is blocked until all readiness checks pass.')}</div>}
             </section>}

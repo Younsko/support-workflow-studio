@@ -1,0 +1,35 @@
+services:
+  support-workflow-studio:
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED: "true"
+    networks:
+      - default
+      - ollama-private
+
+  ollama:
+    image: ollama/ollama:0.40.18
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    networks:
+      ollama-private:
+        aliases:
+          - ollama
+      ollama-egress: {}
+    healthcheck:
+      test: ["CMD", "ollama", "ps"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  ollama-models:
+
+networks:
+  ollama-private:
+    internal: true
+  ollama-egress: {}

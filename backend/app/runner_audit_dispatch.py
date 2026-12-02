@@ -246,10 +246,14 @@ async def dispatch_once(
 async def dispatch_loop(
     store_getter: Callable[[], AuditOutboxStore | None],
     state: dict[str, object],
+    *,
+    refresh_configuration: Callable[[], None] | None = None,
 ) -> None:
     """Poll the local durable outbox only when runner delivery is configured."""
     while True:
         try:
+            if refresh_configuration is not None:
+                refresh_configuration()
             config = RunnerHeartbeatConfig.from_env()
             store = store_getter()
             if config is None or store is None:

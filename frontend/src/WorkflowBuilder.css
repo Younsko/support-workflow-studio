@@ -41,6 +41,11 @@
 .sws-heading p:last-child { color: var(--sws-muted); font-size: 11px; margin: 0; }
 .sws-tabs { gap: 4px; border: 1px solid #e5e9e5; border-radius: 8px; padding: 3px; background: #edf1ee; }
 .sws-heading-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.sws-workflow-switcher, .sws-create-workflow { display: flex; align-items: center; gap: 7px; }
+.sws-workflow-select select, .sws-create-workflow input { min-height: 34px; max-width: 220px; border: 1px solid #dfe7e1; border-radius: 7px; background: #fff; color: #31473d; padding: 0 9px; font-size: 11px; }
+.sws-new-workflow, .sws-create-workflow button { min-height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid #dfe7e1; border-radius: 7px; background: #fff; color: #466353; padding: 0 9px; font-size: 10px; font-weight: 650; }
+.sws-new-workflow:hover, .sws-create-workflow button:hover { background: #f2f6f2; }
+.sws-create-workflow input { width: 190px; }
 .sws-return-setup { display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; color: #54735d; padding: 2px 0; font-size: 10px; font-weight: 650; }
 .sws-return-setup:hover { color: #234c37; text-decoration: underline; text-underline-offset: 3px; }
 .sws-connection-status { display: flex; align-items: center; justify-content: flex-end; gap: 10px; color: #828d86; font-size: 9px; }
@@ -73,6 +78,7 @@
 .sws-library-item > svg { opacity: 0; color: #789182; }
 .sws-library-item:hover { background: #f4f7f5; }
 .sws-library-item:hover > svg { opacity: 1; }
+.sws-palette-empty { margin: 4px 2px 0; color: #78877f; font-size: 10px; line-height: 1.55; }
 .sws-icon-box { width: 27px; height: 27px; display: grid; flex: 0 0 27px; place-items: center; border-radius: 7px; }
 .sws-icon-box.blue, .sws-node-icon.blue { color: #39769b; background: #e8f4fa; }
 .sws-icon-box.slate, .sws-node-icon.slate { color: #64756e; background: #eef2ef; }
@@ -156,6 +162,16 @@
 .sws-step-order button { min-height: 32px; flex: 1 1 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid #dfe8e2; border-radius: 6px; background: #fff; color: #4f6c59; padding: 4px 7px; font-size: 9px; }
 .sws-step-order button:hover:not(:disabled) { background: #eef5f0; border-color: #bfd2c4; }
 .sws-step-order button:disabled { color: #aab5ad; }
+.sws-connection-editor { display: grid; gap: 8px; border: 1px solid #e4ebe6; border-radius: 7px; background: #fff; padding: 9px; }
+.sws-connection-editor > b { color: #516a5b; font-size: 9px; }
+.sws-connection-list { display: grid; gap: 5px; }
+.sws-connection-list > small { color: #899890; font-size: 8px; }
+.sws-connection-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 27px; border: 1px solid #e8eee9; border-radius: 5px; background: #f9fbf9; padding: 3px 6px; color: #52685a; font-size: 8px; }
+.sws-connection-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sws-connection-row button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 22px; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: #947a7a; }
+.sws-connection-row button:hover:not(:disabled) { background: #f5ebeb; color: #8d4a4a; }
+.sws-connection-editor > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; border: 1px solid #c9dbce; border-radius: 6px; background: #f8fbf8; color: #426d52; font-size: 9px; font-weight: 650; }
+.sws-connection-editor > button:disabled { opacity: .5; }
 .sws-inspector-callout { display: flex; align-items: center; gap: 8px; border: 1px solid #f0e8d8; border-radius: 6px; background: #fbf8f0; color: #957945; padding: 8px; font-size: 9px; }
 .sws-approval-card { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; border: 1px solid #e3ece5; border-radius: 7px; background: #f8fbf8; padding: 9px; }
 .sws-approval-card > div { display: flex; align-items: center; gap: 6px; color: #52755f; }
