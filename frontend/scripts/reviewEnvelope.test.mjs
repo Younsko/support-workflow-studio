@@ -100,3 +100,21 @@ test('rejects ciphertext modification and expired envelopes', async () => {
     /binding does not match/,
   )
 })
+
+test('allows approval_version 0 for initial awaiting_human runs and rejects negative or boolean versions', async () => {
+  const initialBinding = { ...binding(), approval_version: 0 }
+  const payload = { ticket: 'initial', draft: 'Initial unedited draft.' }
+  const { privateKey, envelope } = await makeEnvelope(initialBinding, payload)
+
+  assert.deepEqual(
+    await decryptReviewEnvelope({ privateKey, envelope, expectedBinding: initialBinding }),
+    payload,
+  )
+
+  for (const invalidVersion of [-1, false, true, 1.5]) {
+    assert.throws(
+      () => reviewAssociatedData({ ...initialBinding, approval_version: invalidVersion }),
+      /approval version is invalid/,
+    )
+  }
+})

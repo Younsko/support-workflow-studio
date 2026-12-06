@@ -227,6 +227,7 @@ def test_runner_auth_rejects_ambiguous_or_malformed_urls(
         ("GET", "/api/retention/policy", {"Owner", "Admin"}),
         ("GET", "/api/retention/policy/events", {"Owner", "Admin"}),
         ("PUT", "/api/retention/policy", {"Owner", "Admin"}),
+        ("POST", "/api/retention/purge", {"Owner", "Admin"}),
         ("GET", "/api/health", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
         ("GET", "/api/review/devices", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
         ("POST", "/api/review/devices", {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}),
@@ -281,6 +282,7 @@ def test_runner_routes_use_deny_by_default_role_policies(
         ("GET", "/api/retention/policy", "read_support_data"),
         ("GET", "/api/retention/policy/events", "read_support_data"),
         ("PUT", "/api/retention/policy", "manage_retention_policy"),
+        ("POST", "/api/retention/purge", "manage_retention_policy"),
         ("PUT", "/api/setup", "manage_connections"),
         ("POST", "/api/setup/runner-audit/resume", "manage_connections"),
         ("GET", "/api/v1/workflows", "read_support_data"),
@@ -322,6 +324,7 @@ def test_runner_routes_map_to_current_control_plane_actions(
         ("GET", "/api/retention/policy", _OWNER_ADMIN_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/retention/policy/events", _OWNER_ADMIN_EXPECTED_ROLES, "read_support_data"),
         ("PUT", "/api/retention/policy", _OWNER_ADMIN_EXPECTED_ROLES, "manage_retention_policy"),
+        ("POST", "/api/retention/purge", _OWNER_ADMIN_EXPECTED_ROLES, "manage_retention_policy"),
         ("GET", "/api/v1/workflows", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/v1/workflows/workflow-id", _ALL_EXPECTED_ROLES, "read_support_data"),
         ("GET", "/api/v1/workflows/workflow-id/audit", _ALL_EXPECTED_ROLES, "read_support_data"),
@@ -596,6 +599,7 @@ def test_live_runner_middleware_enforces_the_full_role_matrix_before_handlers(
         "GET /api/runs/page": _ALL_EXPECTED_ROLES,
         "GET /api/cases/CASE-123": _ALL_EXPECTED_ROLES,
         "GET /api/setup": _OWNER_ADMIN_EXPECTED_ROLES,
+        "POST /api/retention/purge": _OWNER_ADMIN_EXPECTED_ROLES,
         "POST /api/setup/confluence/check": _OWNER_ADMIN_EXPECTED_ROLES,
         "POST /api/v1/workflows": _BUILDER_EXPECTED_ROLES,
         "POST /api/workflows": _OPERATOR_EXPECTED_ROLES,
@@ -610,6 +614,7 @@ def test_live_runner_middleware_enforces_the_full_role_matrix_before_handlers(
         "POST /api/workflows/missing-run/simulate-publication": 404,
     }
     bodies = {
+        "POST /api/retention/purge": {"dry_run": "not-a-bool"},
         "POST /api/setup/confluence/check": {},
         "POST /api/v1/workflows": {},
         "POST /api/workflows": {"case_id": "SUP-4825"},
@@ -1283,3 +1288,151 @@ def test_runner_cookie_auth_is_workspace_scoped_and_requires_origin_for_changes(
     unsafe_without_origin = client.post("/api/cases", json={})
     assert unsafe_without_origin.status_code == 403
     assert "same-origin" in unsafe_without_origin.json()["detail"]
+
+    unsafe_disallowed_origin = client.post(
+        "/api/cases",
+        headers={"Origin": "https://attacker.example"},
+        json={},
+    )
+    assert unsafe_disallowed_origin.status_code == 403
+    assert "origin is not configured" in unsafe_disallowed_origin.json()["detail"].lower()
+
+
+def test_approval_required_role_is_enforced_on_publish_reconcile_and_simulate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    workspace_id, runner_id = _configure_runner_auth(monkeypatch)
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL", "")
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DB_PATH", str(tmp_path / "approval-role-pub.sqlite3"))
+    demo_case = CaseRecord(
+        id="SYN-ROLE-DEMO",
+        title="Synthetic approval-role simulate test",
+        requester="Synthetic requester",
+        channel="Synthetic",
+        created_at="2026-12-01T10:00:00Z",
+        priority="P3",
+        category="Access",
+        status="Open",
+        body="Synthetic request used only to test simulate-publication role enforcement.",
+        impact="One synthetic user",
+    )
+    jira_case = CaseRecord(
+        id="SYN-ROLE-PUB",
+        external_key="SYN-ROLE-PUB",
+        source="jira-service-management",
+        title="Synthetic approval-role publish test",
+        requester="Synthetic requester",
+        channel="Jira Service Management",
+        created_at="2026-12-01T10:00:00Z",
+        priority="P3",
+        category="Access",
+        status="Open",
+        body="Synthetic request used only to test publish/reconcile role enforcement.",
+        impact="One synthetic user",
+    )
+    sim_run = WorkflowResult(
+        id="d" * 32,
+        case_id=demo_case.id,
+        status="approved",
+        provider_mode="demo",
+        model_name="Synthetic demo",
+        started_at="2026-12-01T10:00:00Z",
+        elapsed_ms=1,
+        score=9.4,
+        rounds=1,
+        candidate_count=1,
+        category="Access",
+        urgency="normal",
+        confidence=1.0,
+        evidence=[],
+        plan=[],
+        draft="Synthetic approved reply for simulate role enforcement.",
+        reviewer_findings=[],
+        stages=[],
+        workflow_id="flow-approval-role-sim",
+        workflow_version=1,
+        workflow_content_hash="a" * 64,
+        execution_mode="synthetic_test",
+        approval_required_role="Owner",
+        ticket_comment_outcome="not_started",
+    )
+    pub_run = WorkflowResult(
+        id="e" * 32,
+        case_id=jira_case.id,
+        status="approved",
+        provider_mode="demo",
+        model_name="Synthetic demo",
+        started_at="2026-12-01T10:00:00Z",
+        elapsed_ms=1,
+        score=9.4,
+        rounds=1,
+        candidate_count=1,
+        category="Access",
+        urgency="normal",
+        confidence=1.0,
+        evidence=[],
+        plan=[],
+        draft="Synthetic approved reply for publish/reconcile role enforcement.",
+        reviewer_findings=[],
+        stages=[],
+        workflow_id="flow-approval-role-pub",
+        workflow_version=1,
+        workflow_content_hash="a" * 64,
+        approval_required_role="Owner",
+        ticket_comment_outcome="unknown",
+    )
+    store = LocalStore(tmp_path / "approval-role-pub.sqlite3")
+    store.bind_runner_identity(workspace_id, runner_id)
+    store.save_case(demo_case)
+    store.save_case(jira_case)
+    store.save_run(sim_run)
+    store.save_run(pub_run)
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "RUNS", {})
+    token_roles = {"approver-token": "Approver", "admin-token": "Admin", "owner-token": "Owner"}
+    monkeypatch.setattr(
+        runner_auth,
+        "verify_workspace_session",
+        lambda token, **_kwargs: {
+            "workspace_id": workspace_id,
+            "runner_id": runner_id,
+            "role": token_roles[token],
+            "sub": f"synthetic-{token_roles[token].casefold()}",
+            "jti": token,
+        },
+    )
+
+    async def current_role(_config, token: str, _action: str) -> str:
+        return token_roles[token]
+
+    monkeypatch.setattr(main, "_recheck_current_workspace_authorization", current_role)
+
+    with TestClient(main.app) as client:
+        for token in ("approver-token", "admin-token"):
+            headers = {"Authorization": f"Bearer {token}"}
+            assert (
+                client.post(f"/api/v1/runs/{pub_run.id}/publish", headers=headers).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    f"/api/v1/runs/{pub_run.id}/reconcile-publication",
+                    headers=headers,
+                    json={"comment_id": "12345", "confirmed_published": True},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    f"/api/workflows/{sim_run.id}/simulate-publication",
+                    headers=headers,
+                ).status_code
+                == 403
+            )
+
+        owner_sim = client.post(
+            f"/api/workflows/{sim_run.id}/simulate-publication",
+            headers={"Authorization": "Bearer owner-token"},
+        )
+        assert owner_sim.status_code == 200, owner_sim.text
+        assert owner_sim.json()["simulated"] is True

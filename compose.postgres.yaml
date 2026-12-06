@@ -4,7 +4,7 @@ services:
       support-workflow-postgres:
         condition: service_healthy
     environment:
-      SUPPORT_WORKFLOW_DATABASE_URL: postgresql://${SUPPORT_WORKFLOW_POSTGRES_USER:-support_workflow}:${SUPPORT_WORKFLOW_POSTGRES_PASSWORD:?Set SUPPORT_WORKFLOW_POSTGRES_PASSWORD in the ignored .env file}@support-workflow-postgres:5432/${SUPPORT_WORKFLOW_POSTGRES_DB:-support_workflow}
+      SUPPORT_WORKFLOW_DATABASE_URL_FILE: /run/secrets/support-workflow-database-url
 
   support-workflow-postgres:
     image: postgres:17.12-alpine3.24
@@ -12,9 +12,10 @@ services:
     environment:
       POSTGRES_DB: ${SUPPORT_WORKFLOW_POSTGRES_DB:-support_workflow}
       POSTGRES_USER: ${SUPPORT_WORKFLOW_POSTGRES_USER:-support_workflow}
-      POSTGRES_PASSWORD: ${SUPPORT_WORKFLOW_POSTGRES_PASSWORD:?Set SUPPORT_WORKFLOW_POSTGRES_PASSWORD in the ignored .env file}
+      POSTGRES_PASSWORD_FILE: /run/secrets/support-workflow-postgres-password
     volumes:
       - workflow-postgres:/var/lib/postgresql/data
+      - ./secrets:/run/secrets:ro
     healthcheck:
       test:
         - CMD-SHELL

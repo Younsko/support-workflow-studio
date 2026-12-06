@@ -954,6 +954,8 @@ def test_content_retention_policy_is_disabled_versioned_and_workspace_scoped(tmp
         {
             "version": 1,
             "retention_days": 90,
+            "enabled": False,
+            "enforcement": "preview_only",
             "occurred_at": saved["updated_at"],
             "actor_id": "a" * 64,
         }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { webcrypto } from 'node:crypto'
-import { openPrivateReviewPacket } from '../src/control-plane/privateReviewClient.mjs'
+import { openPrivateReviewPacket, openRelayedPrivateReviewPacket } from '../src/control-plane/privateReviewClient.mjs'
 import { reviewAssociatedData } from '../src/control-plane/reviewEnvelope.mjs'
 import { generateReviewDeviceKeyPair } from '../src/control-plane/reviewDevices.mjs'
 import { saveReviewDeviceKeys } from '../src/control-plane/reviewDeviceKeyStore.mjs'
@@ -132,6 +132,111 @@ test('selects the approved local device, signs the request, and decrypts the bou
     assert.equal(signedRequest.approval_version, run.approval_version)
     assert.equal(signedRequest.source_snapshot_hash, run.source_snapshot_hash)
     assert.equal(signedRequest.signature.length > 80, true)
+  } finally {
+    if (previousIndexedDb === undefined) delete globalThis.indexedDB
+    else globalThis.indexedDB = previousIndexedDb
+  }
+})
+
+test('openRelayedPrivateReviewPacket supports approval_version 0, 202 polling, and decrypts the relayed envelope', async () => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = fakeIndexedDb()
+  try {
+    const identity = { workspaceId: 'a'.repeat(32), runnerId: 'b'.repeat(32), memberId: 'c'.repeat(64) }
+    const run = {
+      id: 'run-initial', case_id: 'case-initial', approval_version: 0,
+      source_snapshot_hash: 'd'.repeat(64), status: 'awaiting_human', draft: '',
+    }
+    const device = await generateReviewDeviceKeyPair()
+    await saveReviewDeviceKeys(identity.workspaceId, identity.memberId, device)
+    const packet = {
+      ticket: { id: run.case_id, title: 'Initial ticket', body: 'Private body for version 0.' },
+      review: { id: run.id, approval_version: 0, draft: 'Initial synthetic reply' },
+    }
+    const calls = []
+    let capturedBinding = null
+    let pollCount = 0
+    const fetcher = async (input, init = {}) => {
+      calls.push({ input, init })
+      if (init.method === 'POST') {
+        const requestBody = JSON.parse(init.body)
+        capturedBinding = {
+          protocol_version: 'sws-review-v1',
+          workspace_id: identity.workspaceId,
+          runner_id: identity.runnerId,
+          member_id: identity.memberId,
+          device_id: device.deviceId,
+          run_id: run.id,
+          approval_version: 0,
+          source_snapshot_hash: run.source_snapshot_hash,
+          request_id: requestBody.request_id,
+          expires_at: requestBody.expires_at,
+        }
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({ status: 'pending', request_id: requestBody.request_id }),
+        }
+      }
+      pollCount += 1
+      if (pollCount === 1) {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({ status: 'processing', request_id: capturedBinding.request_id }),
+        }
+      }
+      const envelope = await makeEnvelope(device, capturedBinding, packet)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: 'completed', request_id: capturedBinding.request_id, envelope }),
+      }
+    }
+
+    const opened = await openRelayedPrivateReviewPacket({
+      identity,
+      run,
+      fetcher,
+      controlPlaneBaseUrl: 'https://cp.example.test',
+      accessToken: 'oidc-access-token',
+      pollIntervalMs: 1,
+      sleep: async () => {},
+    })
+    assert.equal(opened.deviceId, device.deviceId)
+    assert.deepEqual(opened.packet, packet)
+    assert.equal(calls.length, 3)
+    assert.equal(
+      calls[0].input,
+      `https://cp.example.test/api/v1/workspaces/${identity.workspaceId}/runners/${identity.runnerId}/review-relay/requests`,
+    )
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer oidc-access-token')
+    assert.equal(
+      calls[1].input,
+      `https://cp.example.test/api/v1/workspaces/${identity.workspaceId}/review-relay/requests/${capturedBinding.request_id}`,
+    )
+
+    const rejectedFetcher = async (input, init = {}) => {
+      if (init.method === 'POST') {
+        return { ok: true, status: 202, json: async () => ({ status: 'pending' }) }
+      }
+      return {
+        ok: false,
+        status: 403,
+        json: async () => ({ detail: 'An approved review device for this member is required.' }),
+      }
+    }
+    await assert.rejects(
+      openRelayedPrivateReviewPacket({
+        identity,
+        run,
+        device,
+        fetcher: rejectedFetcher,
+        pollIntervalMs: 1,
+        sleep: async () => {},
+      }),
+      /approved review device/,
+    )
   } finally {
     if (previousIndexedDb === undefined) delete globalThis.indexedDB
     else globalThis.indexedDB = previousIndexedDb

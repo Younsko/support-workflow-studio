@@ -11,11 +11,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from .secret_sources import read_secret_from_env
 from .store import configured_store_path
 
 
 def _resolved_source(path: Path) -> Path:
-    source = path.expanduser().resolve(strict=True)
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        raise ValueError("Refusing to read through a source symlink.")
+    source = expanded.resolve(strict=True)
     if not source.is_file():
         raise ValueError("The SQLite source must be a regular file.")
     return source
@@ -150,7 +154,7 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = _parser().parse_args()
     try:
-        if os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip() and not args.sqlite_only:
+        if read_secret_from_env("SUPPORT_WORKFLOW_DATABASE_URL") and not args.sqlite_only:
             raise ValueError(
                 "PostgreSQL is the active runner store, but this command only backs up SQLite. "
                 "Use the database operator's PostgreSQL backup process, or pass --sqlite-only "

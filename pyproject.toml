@@ -33,3 +33,9 @@ app = ["static/*", "static/assets/*"]
 [tool.pytest.ini_options]
 pythonpath = ["backend"]
 asyncio_mode = "auto"
+markers = [
+  "m2_contract: tests for the M2 recovery and retention contracts",
+  "m3_contract: tests for encrypted private review and relay contracts",
+  "m5_contract: tests for file-backed secrets and deployment contracts",
+  "requires_postgres: tests requiring the configured PostgreSQL service",
+]

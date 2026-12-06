@@ -1,9 +1,9 @@
 # Operations and recovery guide (draft)
 
-**Status:** Draft for operator review; no production deployment or restore drill has been performed.  
-**Audience:** The person operating a local installation or the experimental control-plane service.  
-**Owner:** Not assigned.  
-**Last source review:** 2026-11-26.  
+**Status:** Draft for operator review; synthetic SQLite backup/crash-recovery drills pass locally, but no live Postgres or production restore drill has been performed.
+**Audience:** The person operating a local installation or the experimental control-plane service.
+**Owner:** Not assigned.
+**Last source review:** 2026-12-06.
 **Data classification:** Runner database backups may contain ticket-derived content, workflow drafts, run history, and audit metadata. Operator settings and credentials are stored separately from the database, including in `settings.env` for the Compose preview. Control-plane database backups contain membership and authentication metadata. Treat each backup as sensitive and restrict it to the same or stronger access boundary as the source.
 
 This guide describes what must be preserved and how to plan a recovery. It does not establish production recovery time or recovery point objectives. Set those objectives, retention periods, encryption, backup cadence, access policy, and escalation ownership before using customer data.

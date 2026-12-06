@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import wraps
@@ -28,7 +28,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import JSONResponse
 
 from .confluence import (
@@ -44,6 +44,7 @@ from .execution_plan import (
     compile_published_workflow,
 )
 from .fixtures import demo_cases
+from .http_ssl import ssl_verify_context
 from .itsm import (
     ITSMConfigurationError,
     ITSMOutcomeUnknown,
@@ -98,6 +99,7 @@ from .runner_heartbeat import (
     initial_heartbeat_state,
 )
 from .runner_identity import RunnerIdentity
+from .runner_review_relay import relay_loop
 from .schemas import (
     CasePage,
     CaseRecord,
@@ -120,6 +122,7 @@ from .servicenow import (
 )
 from .store import (
     _SAFE_CASE_ID,
+    ContentPurgeRestoreBlocked,
     RetentionPolicyVersionConflict,
     ReviewEnvelopeRateLimitExceeded,
     WorkflowStateStore,
@@ -305,8 +308,19 @@ class RunnerHandoffRedeemRequest(BaseModel):
 
 
 class ContentRetentionPolicyWrite(BaseModel):
-    retention_days: int | None = Field(ge=1, le=3650, strict=True)
+    model_config = ConfigDict(extra="forbid")
+
+    retention_days: int | None = Field(default=None, ge=1, le=3650, strict=True)
     expected_version: int = Field(ge=0, strict=True)
+    enabled: bool = Field(default=False, strict=True)
+    enforcement: Literal["preview_only", "enforce"] = "preview_only"
+
+
+class ContentRetentionPurgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool | None = Field(default=None, strict=True)
+    expected_policy_version: int | None = Field(default=None, ge=0, strict=True)
 
 
 class ReviewDeviceRegistration(BaseModel):
@@ -338,7 +352,7 @@ class ReviewEnvelopeRequest(BaseModel):
 
     device_id: str = Field(pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
     run_id: str = Field(min_length=1, max_length=128)
-    approval_version: int = Field(ge=1, strict=True)
+    approval_version: int = Field(ge=0, strict=True)
     source_snapshot_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     expires_at: str = Field(min_length=24, max_length=24)
@@ -1323,8 +1337,9 @@ def _tag_local_case(case_id: str, tag: str, enabled: bool) -> None:
         preserved = [item for item in case.tags if item.startswith("studio-triage-")]
         case_tags = set(case.tags) - set(preserved)
         case_tags.update(JIRA_LOCAL_TAGS.get(case_id, set()))
-        CASES[case_id] = case.model_copy(update={"tags": sorted(case_tags)})
-        _save_case(CASES[case_id])
+        updated_case = case.model_copy(update={"tags": sorted(case_tags)})
+        _save_case(updated_case)
+        CASES[case_id] = updated_case
 
 
 def _durable_jira_local_tags(
@@ -1421,15 +1436,26 @@ async def _poll_jira_once() -> None:
         unique_cases = {case.id: case for case in remote_cases}
         remote_cases = list(unique_cases.values())
         now = datetime.now(UTC).isoformat(timespec="seconds")
-        new_cases = [case for case in remote_cases if case.id not in JIRA_SEEN_KEYS]
+        saved_remote_cases: list[CaseRecord] = []
         for case in remote_cases:
-            CASES[case.id] = case.model_copy(
+            synced_case = case.model_copy(
                 update={
                     "tags": sorted(set(case.tags) | JIRA_LOCAL_TAGS.get(case.id, set()))
                 }
             )
-            _save_case(CASES[case.id])
+            try:
+                _save_case(synced_case)
+            except ContentPurgeRestoreBlocked:
+                CASES.pop(case.id, None)
+                JIRA_SEEN_KEYS.discard(case.id)
+                JIRA_PENDING_TRIAGE_ATTEMPTS.pop(case.id, None)
+                JIRA_LOCAL_TAGS.pop(case.id, None)
+                continue
+            CASES[case.id] = synced_case
+            saved_remote_cases.append(synced_case)
 
+        remote_cases = saved_remote_cases
+        new_cases = [case for case in remote_cases if case.id not in JIRA_SEEN_KEYS]
         JIRA_SEEN_KEYS.update(case.id for case in remote_cases)
         # The first successful poll establishes a creation-time baseline. The
         # auto-triage baseline also resets when its opt-in setting is enabled.
@@ -1651,7 +1677,7 @@ async def _poll_jira_once() -> None:
                     lease_lost.set()
                     raise AutoTriageLeaseLost("Auto-triage ownership expired.")
                 if str(details.get("status_category", "")).upper() == "DONE":
-                    CASES[case.id] = case.model_copy(
+                    done_case = case.model_copy(
                         update={
                             "title": details["summary"],
                             "body": details["description"],
@@ -1661,7 +1687,8 @@ async def _poll_jira_once() -> None:
                             "requester": str(details.get("requester") or case.requester),
                         }
                     )
-                    _save_case(CASES[case.id])
+                    _save_case(done_case)
+                    CASES[case.id] = done_case
                     if triage_claimed and store is not None:
                         released = store.release_auto_triage(
                             case_id=case.id,
@@ -1692,8 +1719,8 @@ async def _poll_jira_once() -> None:
                         "requester": str(details.get("requester") or case.requester),
                     }
                 )
-                CASES[case.id] = case
                 _save_case(case)
+                CASES[case.id] = case
                 result: WorkflowResult | None = None
                 execution_claim: tuple[str, str] | None = None
                 execution_run_id: str | None = None
@@ -1835,6 +1862,13 @@ async def _poll_jira_once() -> None:
                 )
                 JIRA_PENDING_TRIAGE_ATTEMPTS[case.id] = attempts
                 _tag_local_case(case.id, "studio-triage-retry-pending", True)
+                _save_monitor_checkpoint()
+                continue
+            except ContentPurgeRestoreBlocked:
+                CASES.pop(case.id, None)
+                JIRA_SEEN_KEYS.discard(case.id)
+                JIRA_PENDING_TRIAGE_ATTEMPTS.pop(case.id, None)
+                JIRA_LOCAL_TAGS.pop(case.id, None)
                 _save_monitor_checkpoint()
                 continue
             except HTTPException as exc:
@@ -2054,6 +2088,61 @@ async def _private_checkpoint_purge_loop() -> None:
             _LOGGER.exception("Private run checkpoint expiry cleanup failed.")
 
 
+async def _content_retention_purge_loop() -> None:
+    lease_owner = uuid4().hex
+    interval_seconds = 3600
+    while True:
+        await asyncio.sleep(interval_seconds)
+        store = STATE_STORE
+        if store is None:
+            continue
+        try:
+            policy = await asyncio.to_thread(store.load_content_retention_policy)
+            if (
+                policy.get("enabled") is not True
+                or policy.get("enforcement") != "enforce"
+                or not isinstance(policy.get("retention_days"), int)
+            ):
+                continue
+            claim = await asyncio.to_thread(
+                store.claim_periodic_task,
+                task_id="content-retention-purge",
+                lease_owner=lease_owner,
+                now=datetime.now(UTC),
+                interval_seconds=interval_seconds,
+                lease_seconds=120,
+            )
+            if claim.get("state") != "acquired":
+                continue
+            try:
+                result = await asyncio.to_thread(
+                    store.purge_expired_content,
+                    now=datetime.now(UTC),
+                )
+                purged_case_ids = tuple(result.get("purged_case_ids", ()))
+                purged_run_ids = tuple(result.get("purged_run_ids", ()))
+                if purged_case_ids or purged_run_ids:
+                    _evict_purged_process_caches(purged_case_ids, purged_run_ids)
+                if result.get("deleted_cases") or result.get("deleted_runs"):
+                    _LOGGER.info(
+                        "Content retention purge removed %s case(s) and %s run(s).",
+                        result.get("deleted_cases", 0),
+                        result.get("deleted_runs", 0),
+                    )
+            finally:
+                await asyncio.to_thread(
+                    store.finish_periodic_task,
+                    task_id="content-retention-purge",
+                    lease_owner=lease_owner,
+                    now=datetime.now(UTC),
+                    interval_seconds=interval_seconds,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("Scheduled content retention purge failed.")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global STATE_STORE
@@ -2062,7 +2151,9 @@ async def lifespan(_: FastAPI):
     monitor: asyncio.Task[None] | None = None
     runner_heartbeat: asyncio.Task[None] | None = None
     runner_audit_dispatch: asyncio.Task[None] | None = None
+    runner_review_relay: asyncio.Task[None] | None = None
     private_checkpoint_purge: asyncio.Task[None] | None = None
+    content_retention_purge: asyncio.Task[None] | None = None
     try:
         STATE_STORE = configured_store()
         runner_identity = RunnerIdentity.from_env()
@@ -2169,8 +2260,18 @@ async def lifespan(_: FastAPI):
                 refresh_configuration=_refresh_setup_environment_from_file,
             )
         )
+        runner_review_relay = asyncio.create_task(
+            relay_loop(
+                envelope_builder=_generate_review_envelope_for_actor,
+                store_getter=lambda: STATE_STORE,
+                refresh_configuration=_refresh_setup_environment_from_file,
+            )
+        )
         private_checkpoint_purge = asyncio.create_task(
             _private_checkpoint_purge_loop()
+        )
+        content_retention_purge = asyncio.create_task(
+            _content_retention_purge_loop()
         )
         yield
     finally:
@@ -2178,7 +2279,9 @@ async def lifespan(_: FastAPI):
             monitor,
             runner_heartbeat,
             runner_audit_dispatch,
+            runner_review_relay,
             private_checkpoint_purge,
+            content_retention_purge,
         ):
             if task is None:
                 continue
@@ -2475,11 +2578,37 @@ def _cache_run(result: WorkflowResult) -> None:
             RUNS.pop(next(iter(RUNS)))
 
 
+def _evict_purged_process_caches(
+    purged_case_ids: Iterable[str], purged_run_ids: Iterable[str]
+) -> None:
+    case_id_list = tuple(purged_case_ids)
+    run_id_set = set(purged_run_ids)
+    case_id_set = set(case_id_list)
+    for case_id in case_id_list:
+        CASES.pop(case_id, None)
+        JIRA_SEEN_KEYS.discard(case_id)
+        JIRA_PENDING_TRIAGE_ATTEMPTS.pop(case_id, None)
+        JIRA_LOCAL_TAGS.pop(case_id, None)
+    for run_id in list(RUNS):
+        if run_id in run_id_set or RUNS[run_id].case_id in case_id_set:
+            RUNS.pop(run_id, None)
+    JIRA_MONITOR_STATE["retry_pending_count"] = len(JIRA_PENDING_TRIAGE_ATTEMPTS)
+
+
+def _visible_demo_cases(store: WorkflowStateStore) -> list[CaseRecord]:
+    fixtures = demo_cases()
+    try:
+        purged = store.purged_case_ids([case.id for case in fixtures])
+    except ContentPurgeRestoreBlocked:
+        return []
+    return [case for case in fixtures if case.id not in purged]
+
+
 def _case_snapshot() -> dict[str, CaseRecord]:
     """Load the active workspace's current cases, retaining only bundled demo fixtures."""
     if STATE_STORE is None:
         return dict(CASES)
-    cases = {case.id: case for case in demo_cases()}
+    cases = {case.id: case for case in _visible_demo_cases(STATE_STORE)}
     cases.update(STATE_STORE.load_cases())
     return cases
 
@@ -2497,7 +2626,10 @@ def _load_active_case(case_id: str) -> CaseRecord | None:
         case = STATE_STORE.load_case(case_id)
         if case is not None:
             return case
-        return next((fixture for fixture in demo_cases() if fixture.id == case_id), None)
+        return next(
+            (fixture for fixture in _visible_demo_cases(STATE_STORE) if fixture.id == case_id),
+            None,
+        )
     return CASES.get(case_id)
 
 
@@ -2581,6 +2713,7 @@ async def redeem_runner_handoff(
             timeout=httpx.Timeout(5.0, connect=2.0),
             follow_redirects=False,
             trust_env=False,
+            verify=ssl_verify_context(),
         ) as client:
             upstream_response = await client.post(
                 f"{auth_config.control_plane_api_url}/api/v1/runner/session/redeem",
@@ -2992,53 +3125,81 @@ async def revoke_review_device(
     return {"device": device}
 
 
-@app.post("/api/review/envelopes")
-async def create_review_envelope_for_browser(
-    body: ReviewEnvelopeRequest, request: Request, response: Response
+async def _generate_review_envelope_for_actor(
+    actor: dict[str, str],
+    *,
+    device_id: str,
+    run_id: str,
+    approval_version: int,
+    source_snapshot_hash: str,
+    request_id: str,
+    expires_at: str,
+    signature: str,
 ) -> dict[str, object]:
-    actor = _review_device_actor(request)
-    expiry = _review_envelope_expiry(body.expires_at)
+    expiry = _review_envelope_expiry(expires_at)
     now = datetime.now(UTC)
     if expiry <= now or (expiry - now).total_seconds() > 120:
-        raise HTTPException(status_code=422, detail="The review envelope expiry is invalid or too distant.")
+        raise HTTPException(
+            status_code=422,
+            detail="The review envelope expiry is invalid or too distant.",
+        )
+    if STATE_STORE is None:
+        raise HTTPException(status_code=503, detail="Runner review storage is unavailable.")
 
     device = STATE_STORE.get_review_device(
-        runner_id=actor["runner_id"], device_id=body.device_id
+        runner_id=actor["runner_id"], device_id=device_id
     )
     if (
         device is None
         or device["status"] != "approved"
         or device["member_id"] != actor["actor_id"]
     ):
-        raise HTTPException(status_code=403, detail="An approved review device for this member is required.")
+        raise HTTPException(
+            status_code=403,
+            detail="An approved review device for this member is required.",
+        )
     try:
         binding = ReviewEnvelopeBinding(
-            workspace_id=actor["workspace_id"], runner_id=actor["runner_id"],
-            member_id=actor["actor_id"], device_id=body.device_id, run_id=body.run_id,
-            approval_version=body.approval_version,
-            source_snapshot_hash=body.source_snapshot_hash, request_id=body.request_id,
+            workspace_id=actor["workspace_id"],
+            runner_id=actor["runner_id"],
+            member_id=actor["actor_id"],
+            device_id=device_id,
+            run_id=run_id,
+            approval_version=approval_version,
+            source_snapshot_hash=source_snapshot_hash,
+            request_id=request_id,
             expires_at=expiry,
         )
-        signature = decode_review_device_bytes(body.signature, 64)
+        signature_bytes = decode_review_device_bytes(signature, 64)
         signing_key = decode_review_device_bytes(str(device["signing_public_key"]), 65)
         if not verify_review_request_signature(
-            public_key=signing_key, signature=signature, binding=binding
+            public_key=signing_key, signature=signature_bytes, binding=binding
         ):
-            raise HTTPException(status_code=401, detail="The private review request proof is invalid.")
+            raise HTTPException(
+                status_code=401, detail="The private review request proof is invalid."
+            )
     except ReviewCryptoUnavailable as exc:
-        raise HTTPException(status_code=503, detail="Private review encryption is unavailable.") from exc
+        raise HTTPException(
+            status_code=503, detail="Private review encryption is unavailable."
+        ) from exc
     except ReviewEnvelopeInvalid as exc:
-        raise HTTPException(status_code=422, detail="The private review request is malformed.") from exc
+        raise HTTPException(
+            status_code=422, detail="The private review request is malformed."
+        ) from exc
 
     # Atomically consume the signed one-use request before ticket freshness
     # checks or encryption. A replay must not trigger another external read.
     try:
         claimed = STATE_STORE.claim_review_envelope_request(
-            runner_id=actor["runner_id"], member_id=actor["actor_id"],
-            device_id=body.device_id, run_id=body.run_id, request_id=body.request_id,
-            approval_version=body.approval_version,
-            source_snapshot_hash=body.source_snapshot_hash,
-            expires_at=expiry, now=now,
+            runner_id=actor["runner_id"],
+            member_id=actor["actor_id"],
+            device_id=device_id,
+            run_id=run_id,
+            request_id=request_id,
+            approval_version=approval_version,
+            source_snapshot_hash=source_snapshot_hash,
+            expires_at=expiry,
+            now=now,
         )
     except ReviewEnvelopeRateLimitExceeded as exc:
         raise HTTPException(
@@ -3047,67 +3208,128 @@ async def create_review_envelope_for_browser(
             headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="The review device was revoked or is no longer trusted.") from exc
+        raise HTTPException(
+            status_code=403,
+            detail="The review device was revoked or is no longer trusted.",
+        ) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail="The private review request binding is no longer valid.") from exc
+        raise HTTPException(
+            status_code=409,
+            detail="The private review request binding is no longer valid.",
+        ) from exc
     if not claimed:
-        raise HTTPException(status_code=409, detail="This private review request has already been used.")
+        raise HTTPException(
+            status_code=409, detail="This private review request has already been used."
+        )
 
-    result = STATE_STORE.load_run(body.run_id)
+    result = STATE_STORE.load_run(run_id)
     if (
         result is None
         or result.status not in {"awaiting_human", "approved", "edited"}
         or not result.draft.strip()
-        or result.approval_version != body.approval_version
-        or result.source_snapshot_hash != body.source_snapshot_hash
+        or result.approval_version != approval_version
+        or result.source_snapshot_hash != source_snapshot_hash
     ):
-        raise HTTPException(status_code=409, detail="The review is stale or not eligible for human review.")
+        raise HTTPException(
+            status_code=409,
+            detail="The review is stale or not eligible for human review.",
+        )
     case = _load_active_case(result.case_id)
     if case is None:
-        raise HTTPException(status_code=404, detail="The ticket for this review is no longer available.")
+        raise HTTPException(
+            status_code=404, detail="The ticket for this review is no longer available."
+        )
     await _require_current_ticket_snapshot(result, case)
 
     # Re-read after the external freshness check so concurrent edits invalidate the signed binding.
-    latest = STATE_STORE.load_run(body.run_id)
+    latest = STATE_STORE.load_run(run_id)
     latest_case = _load_active_case(result.case_id)
     if (
         latest is None
         or latest_case is None
         or latest.status not in {"awaiting_human", "approved", "edited"}
-        or latest.approval_version != body.approval_version
-        or latest.source_snapshot_hash != body.source_snapshot_hash
+        or latest.approval_version != approval_version
+        or latest.source_snapshot_hash != source_snapshot_hash
         or latest_case.title != case.title
         or latest_case.body != case.body
         or latest_case.status != case.status
     ):
-        raise HTTPException(status_code=409, detail="The ticket or review changed while preparing the private packet.")
+        raise HTTPException(
+            status_code=409,
+            detail="The ticket or review changed while preparing the private packet.",
+        )
 
     payload = {
         "ticket": {
-            "id": latest_case.id, "title": latest_case.title,
-            "requester": latest_case.requester, "channel": latest_case.channel,
-            "created_at": latest_case.created_at, "priority": latest_case.priority,
-            "category": latest_case.category, "status": latest_case.status,
-            "body": latest_case.body, "impact": latest_case.impact,
+            "id": latest_case.id,
+            "title": latest_case.title,
+            "requester": latest_case.requester,
+            "channel": latest_case.channel,
+            "created_at": latest_case.created_at,
+            "priority": latest_case.priority,
+            "category": latest_case.category,
+            "status": latest_case.status,
+            "body": latest_case.body,
+            "impact": latest_case.impact,
             "tags": latest_case.tags,
-            "source": latest_case.source, "external_key": latest_case.external_key,
+            "source": latest_case.source,
+            "external_key": latest_case.external_key,
         },
-        "review": latest.model_dump(mode="json", include={
-            "id", "status", "approval_version", "score", "support_level",
-            "support_route_reason", "confidence", "evidence", "plan",
-            "plan_reviews", "draft", "verifier_findings", "reviewer_findings",
-            "work_lanes", "council_options", "human_decision",
-        }),
+        "review": latest.model_dump(
+            mode="json",
+            include={
+                "id",
+                "status",
+                "approval_version",
+                "score",
+                "support_level",
+                "support_route_reason",
+                "confidence",
+                "evidence",
+                "plan",
+                "plan_reviews",
+                "draft",
+                "verifier_findings",
+                "reviewer_findings",
+                "work_lanes",
+                "council_options",
+                "human_decision",
+            },
+        ),
     }
     try:
-        envelope = create_review_envelope(
-            browser_public_key=decode_review_device_bytes(str(device["ecdh_public_key"]), 65),
-            binding=binding, payload=payload,
+        return create_review_envelope(
+            browser_public_key=decode_review_device_bytes(
+                str(device["ecdh_public_key"]), 65
+            ),
+            binding=binding,
+            payload=payload,
         )
     except ReviewCryptoUnavailable as exc:
-        raise HTTPException(status_code=503, detail="Private review encryption is unavailable.") from exc
+        raise HTTPException(
+            status_code=503, detail="Private review encryption is unavailable."
+        ) from exc
     except ReviewEnvelopeInvalid as exc:
-        raise HTTPException(status_code=422, detail="The private review packet is invalid.") from exc
+        raise HTTPException(
+            status_code=422, detail="The private review packet is invalid."
+        ) from exc
+
+
+@app.post("/api/review/envelopes")
+async def create_review_envelope_for_browser(
+    body: ReviewEnvelopeRequest, request: Request, response: Response
+) -> dict[str, object]:
+    actor = _review_device_actor(request)
+    envelope = await _generate_review_envelope_for_actor(
+        actor,
+        device_id=body.device_id,
+        run_id=body.run_id,
+        approval_version=body.approval_version,
+        source_snapshot_hash=body.source_snapshot_hash,
+        request_id=body.request_id,
+        expires_at=body.expires_at,
+        signature=body.signature,
+    )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     return {"envelope": envelope}
@@ -3270,7 +3492,7 @@ async def get_setup() -> dict[str, object]:
         "control_plane_api_url": os.getenv("SUPPORT_CONTROL_PLANE_API_URL", ""),
         "runner_id": os.getenv("SUPPORT_RUNNER_ID", ""),
         "runner_heartbeat_token_configured": bool(
-            os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN", "").strip()
+            read_secret_from_env("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN")
         ),
         "runner_heartbeat_interval_seconds": _runner_heartbeat_interval_seconds(),
         "private_run_checkpoint_retention_hours": _private_run_checkpoint_retention_hours(),
@@ -3610,14 +3832,30 @@ async def get_setup_readiness() -> dict[str, object]:
 
 @app.get("/api/retention/preview")
 async def preview_content_retention(
-    retention_days: int = Query(ge=1, le=3650),
+    retention_days: int | None = Query(default=None, ge=1, le=3650),
 ) -> dict[str, object]:
     """Return aggregate-only preview counts for a proposed content policy."""
     store = STATE_STORE or configured_store()
     if store is None:
         raise HTTPException(status_code=503, detail="Local state storage is not ready.")
+    resolved_days = retention_days
+    if resolved_days is None:
+        try:
+            policy = store.load_content_retention_policy()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Retention preview is unavailable because runner storage could not be read.",
+            ) from exc
+        configured_days = policy.get("retention_days")
+        if not isinstance(configured_days, int):
+            raise HTTPException(
+                status_code=422,
+                detail="Provide retention_days (1..3650) or configure a retention policy first.",
+            )
+        resolved_days = configured_days
     try:
-        return store.preview_content_retention(retention_days, datetime.now(UTC))
+        return store.preview_content_retention(resolved_days, datetime.now(UTC))
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -3665,6 +3903,8 @@ async def save_content_retention_policy(
             expected_version=body.expected_version,
             updated_at=datetime.now(UTC),
             updated_by=actor if isinstance(actor, str) else None,
+            enabled=body.enabled,
+            enforcement=body.enforcement,
         )
     except RetentionPolicyVersionConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -3672,6 +3912,36 @@ async def save_content_retention_policy(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Retention policy could not be saved.") from exc
+
+
+@app.post("/api/retention/purge")
+async def purge_expired_content(
+    request: Request,
+    body: ContentRetentionPurgeRequest | None = None,
+) -> dict[str, object]:
+    """Execute or dry-run transactional content retention purge for the active workspace."""
+    store = STATE_STORE or configured_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="Runner storage is not ready.")
+    actor = _audit_actor_metadata(request).get("actor_id")
+    try:
+        result = store.purge_expired_content(
+            now=datetime.now(UTC),
+            expected_policy_version=body.expected_policy_version if body is not None else None,
+            actor_id=actor if isinstance(actor, str) else None,
+            dry_run=bool(body.dry_run) if body is not None and body.dry_run is not None else False,
+        )
+    except (RetentionPolicyVersionConflict, ContentPurgeRestoreBlocked) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Content retention purge could not complete.") from exc
+    purged_case_ids = tuple(result.pop("purged_case_ids", ()))
+    purged_run_ids = tuple(result.pop("purged_run_ids", ()))
+    if purged_case_ids or purged_run_ids:
+        _evict_purged_process_caches(purged_case_ids, purged_run_ids)
+    return result
 
 
 @app.get("/api/retention/policy/events")
@@ -4244,13 +4514,13 @@ async def save_setup(settings: SetupRequest, request: Request) -> dict[str, obje
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     elif (
         settings.runner_heartbeat_interval_seconds != _runner_heartbeat_interval_seconds()
-        and os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN", "").strip()
+        and read_secret_from_env("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN")
     ):
         try:
             heartbeat_config = RunnerHeartbeatConfig.from_values(
                 os.getenv("SUPPORT_CONTROL_PLANE_API_URL", ""),
                 os.getenv("SUPPORT_RUNNER_ID", ""),
-                os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN", ""),
+                read_secret_from_env("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN"),
                 settings.runner_heartbeat_interval_seconds,
             )
         except RunnerHeartbeatConfigurationError as exc:
@@ -4421,7 +4691,7 @@ async def save_setup(settings: SetupRequest, request: Request) -> dict[str, obje
     prior_jira_key = read_secret_from_env("JSM_API_TOKEN")
     prior_confluence_key = read_secret_from_env("CONFLUENCE_API_TOKEN")
     prior_servicenow_secret = read_secret_from_env("SERVICENOW_CLIENT_SECRET")
-    prior_runner_token = os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN", "").strip()
+    prior_runner_token = read_secret_from_env("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN")
     target_model_key_present = bool(model_api_key) or (
         bool(prior_model_key) and not remove_model_api_key
     )
@@ -4678,8 +4948,15 @@ async def sync_itsm_queue(request: Request = None) -> list[CaseRecord]:  # type:
                         "tags": sorted(set(case.tags) | local_tags),
                     }
                 )
+                try:
+                    _save_case(synced_case)
+                except ContentPurgeRestoreBlocked:
+                    CASES.pop(case.id, None)
+                    JIRA_SEEN_KEYS.discard(case.id)
+                    JIRA_PENDING_TRIAGE_ATTEMPTS.pop(case.id, None)
+                    JIRA_LOCAL_TAGS.pop(case.id, None)
+                    continue
                 CASES[case.id] = synced_case
-                _save_case(synced_case)
                 synced_cases.append(synced_case)
     except ITSMConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -4711,14 +4988,20 @@ async def sync_servicenow_queue(request: Request = None) -> list[CaseRecord]:  #
                     status_code=409,
                     detail="Ticket synchronization ownership expired; the fetched results were discarded. Retry the sync.",
                 )
+            synced_cases: list[CaseRecord] = []
             for case in remote_cases:
                 if lease_lost.is_set():
                     raise HTTPException(
                         status_code=409,
                         detail="Ticket synchronization ownership expired; the remaining results were discarded. Retry the sync.",
                     )
+                try:
+                    _save_case(case)
+                except ContentPurgeRestoreBlocked:
+                    CASES.pop(case.id, None)
+                    continue
                 CASES[case.id] = case
-                _save_case(case)
+                synced_cases.append(case)
     except ServiceNowConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ServiceNowRequestError as exc:
@@ -4729,8 +5012,8 @@ async def sync_servicenow_queue(request: Request = None) -> list[CaseRecord]:  #
             detail="Ticket synchronization ownership expired; the fetched results were discarded. Retry the sync.",
         )
     if _private_browser_request(request):
-        return [_case_for_browser(case, private=True) for case in remote_cases]
-    return remote_cases
+        return [_case_for_browser(case, private=True) for case in synced_cases]
+    return synced_cases
 
 
 @app.get("/api/cases", response_model=list[CaseRecord])
@@ -4751,7 +5034,7 @@ async def list_cases_page(
     """Return a bounded page so large workspaces do not materialize every ticket."""
     store = STATE_STORE or configured_store()
     page = store.load_cases_page(
-        limit=limit, after_id=cursor, query=q, fallback_cases=demo_cases()
+        limit=limit, after_id=cursor, query=q, fallback_cases=_visible_demo_cases(store)
     )
     if _private_browser_request(request):
         return page.model_copy(update={
@@ -4767,7 +5050,7 @@ async def get_case(
     store = STATE_STORE or configured_store()
     case = store.load_case(case_id)
     if case is None:
-        case = next((fixture for fixture in demo_cases() if fixture.id == case_id), None)
+        case = next((fixture for fixture in _visible_demo_cases(store) if fixture.id == case_id), None)
     if case is None:
         raise HTTPException(status_code=404, detail="Support request not found")
     return _case_for_browser(case, private=_private_browser_request(request))
@@ -4776,7 +5059,7 @@ async def get_case(
 @app.get("/api/metrics", response_model=WorkspaceMetrics)
 async def workspace_metrics() -> WorkspaceMetrics:
     case_counts = (
-        STATE_STORE.load_case_metrics_snapshot(demo_cases())
+        STATE_STORE.load_case_metrics_snapshot(_visible_demo_cases(STATE_STORE))
         if STATE_STORE is not None
         else None
     )
@@ -4847,7 +5130,7 @@ async def product_signals(request: Request = None) -> list[dict[str, object]]:  
         candidate_case_id_set = set(candidate_case_ids)
         cases = {
             case.id: case
-            for case in demo_cases()
+            for case in _visible_demo_cases(STATE_STORE)
             if case.id in candidate_case_id_set
         }
         cases.update(STATE_STORE.load_cases_by_ids(candidate_case_ids))
@@ -4919,8 +5202,8 @@ async def create_case(
         impact=request.impact.strip(),
         tags=["synthetic-lab"],
     )
-    CASES[case_id] = case
     _save_case(case)
+    CASES[case_id] = case
     if _private_browser_request(http_request):
         return _case_for_browser(case, private=True)
     return case
@@ -4932,7 +5215,7 @@ async def start_workflow(
 ) -> WorkflowResult:
     if (
         RunnerAuthConfig.from_env() is not None
-        or os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip()
+        or read_secret_from_env("SUPPORT_WORKFLOW_DATABASE_URL")
     ):
         raise HTTPException(
             status_code=410,
@@ -4942,7 +5225,10 @@ async def start_workflow(
             ),
         )
     async with _workflow_lock(request.case_id):
-        result = await _start_workflow_locked(request)
+        try:
+            result = await _start_workflow_locked(request)
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return _run_for_browser(result, private=_private_browser_request(http_request))
 
 
@@ -5057,7 +5343,7 @@ async def start_published_workflow(
                 now=datetime.now(UTC),
                 lease_seconds=3600,
             )
-        except ValueError as exc:
+        except (ValueError, ContentPurgeRestoreBlocked) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if claim["state"] == "completed":
             # A different API process may have completed a decision or publication
@@ -5087,6 +5373,9 @@ async def start_published_workflow(
                 ),
             )
             return _run_for_browser(result, private=_private_browser_request(http_request))
+        except ContentPurgeRestoreBlocked as exc:
+            store.fail_published_run_claim(request.idempotency_key, lease_owner, datetime.now(UTC))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception:
             store.fail_published_run_claim(request.idempotency_key, lease_owner, datetime.now(UTC))
             raise
@@ -5196,12 +5485,21 @@ async def _start_workflow_locked(
                 }
             )
             source_snapshot_hash = _source_snapshot_hash(details, case)
+            try:
+                _save_case(case)
+            except ContentPurgeRestoreBlocked as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             CASES[case.id] = case
-            _save_case(case)
         except (ITSMConfigurationError, ServiceNowConfigurationError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ITSMRequestError, ServiceNowRequestError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+    elif STATE_STORE is not None and STATE_STORE.load_case(case.id) is None:
+        try:
+            _save_case(case)
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        CASES[case.id] = case
     resume_checkpoint: dict[str, object] | None = None
     if (
         execution_plan is not None
@@ -5490,6 +5788,8 @@ async def _start_workflow_locked(
             status_code=502,
             detail="A published workflow node failed. Check the redacted runner execution details.",
         ) from exc
+    except ContentPurgeRestoreBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -5529,21 +5829,25 @@ async def _start_workflow_locked(
         result.execution_mode = (
             "synthetic_test" if execution_plan.synthetic_test else "standard"
         )
-    saved = _save_run(
-        result,
-        audit_event=(
-            result.id,
-            result.case_id,
-            "workflow.started",
-            {
-                "to_status": result.status,
-                "score": result.score,
-                "model_calls_delta": max(0, min(40, result.model_calls)),
-            },
-        ),
-        execution_claim=execution_claim,
-        auto_triage_claim=auto_triage_claim,
-    )
+    try:
+        saved = _save_run(
+            result,
+            audit_event=(
+                result.id,
+                result.case_id,
+                "workflow.started",
+                {
+                    "to_status": result.status,
+                    "score": result.score,
+                    "model_calls_delta": max(0, min(40, result.model_calls)),
+                },
+            ),
+            execution_claim=execution_claim,
+            auto_triage_claim=auto_triage_claim,
+        )
+    except ContentPurgeRestoreBlocked as exc:
+        RUNS.pop(result.id, None)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if auto_triage_claim is not None and not saved:
         raise AutoTriageLeaseLost("Auto-triage ownership expired before the workflow result was committed.")
     if case.source == "jira-service-management":
@@ -5623,6 +5927,8 @@ async def simulate_workflow_publication(
                 result.approval_version,
                 _audit_actor_metadata(request),
             )
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=409,
@@ -5711,6 +6017,8 @@ async def reconcile_ticket_reply(
                 case_id=result.case_id,
                 request_fingerprint=request_fingerprint,
             )
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=409,
@@ -5793,6 +6101,8 @@ async def reconcile_ticket_reply(
                     {"outcome": "published", **actor_metadata},
                 ),
             )
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=409,
@@ -5944,7 +6254,7 @@ async def _publish_ticket_reply_locked(
             run=attempt_result,
             audit_event=attempt_event,
         )
-    except ValueError as exc:
+    except (ValueError, ContentPurgeRestoreBlocked) as exc:
         raise HTTPException(
             status_code=409,
             detail="The durable run or its Jira reply reservation changed before publication.",
@@ -5984,16 +6294,19 @@ async def _publish_ticket_reply_locked(
         event_type: str, outcome: str
     ) -> dict[str, object] | None:
         result.ticket_comment_outcome = outcome
-        recorded = store.save_run(
-            result,
-            audit_event=(
-                result.id,
-                result.case_id,
-                event_type,
-                {"outcome": outcome, **(actor_metadata or {})},
-            ),
-            expected_ticket_comment_outcome="unknown",
-        )
+        try:
+            recorded = store.save_run(
+                result,
+                audit_event=(
+                    result.id,
+                    result.case_id,
+                    event_type,
+                    {"outcome": outcome, **(actor_metadata or {})},
+                ),
+                expected_ticket_comment_outcome="unknown",
+            )
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if recorded:
             _cache_run(result)
             return None
@@ -6076,6 +6389,8 @@ async def _publish_ticket_reply_locked(
                 {"outcome": "published", **(actor_metadata or {})},
             ),
         )
+    except ContentPurgeRestoreBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=502,
@@ -6084,7 +6399,7 @@ async def _publish_ticket_reply_locked(
                 "Inspect the ticket manually; automatic retry is blocked."
             ),
         ) from exc
-        _cache_run(published_result)
+    _cache_run(published_result)
     return {"published": True, "comment_id": published_result.ticket_comment_id, "public": True}
 
 
@@ -6102,6 +6417,7 @@ async def _recheck_current_workspace_authorization(
             timeout=httpx.Timeout(5.0, connect=2.0),
             follow_redirects=False,
             trust_env=False,
+            verify=ssl_verify_context(),
         ) as client:
             response = await client.post(
                 f"{config.control_plane_api_url}/api/v1/runner/session/authorize-action",
@@ -6308,24 +6624,28 @@ async def get_workflow_run(
 @app.get("/api/v1/runs/{run_id}/events")
 async def workflow_run_events(run_id: str) -> list[dict[str, object]]:
     """Read metadata-only local audit events; no ticket or draft text is returned."""
-    run = STATE_STORE.load_run(run_id) if STATE_STORE is not None else RUNS.get(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="Workflow run not found")
     if STATE_STORE is None:
+        if RUNS.get(run_id) is None:
+            raise HTTPException(status_code=404, detail="Workflow run not found")
         return []
-    return STATE_STORE.list_run_events(run_id)
+    events = STATE_STORE.list_run_events(run_id)
+    if not events and STATE_STORE.load_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    return events
 
 
 @app.get("/api/workflows/{run_id}/execution-steps")
 @app.get("/api/v1/runs/{run_id}/execution-steps")
 async def workflow_execution_steps(run_id: str) -> list[dict[str, object]]:
     """Return content-free per-attempt stage checkpoints for local recovery inspection."""
-    run = STATE_STORE.load_run(run_id) if STATE_STORE is not None else RUNS.get(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="Workflow run not found")
     if STATE_STORE is None:
+        if RUNS.get(run_id) is None:
+            raise HTTPException(status_code=404, detail="Workflow run not found")
         raise HTTPException(status_code=503, detail="Local run storage is not ready.")
-    return STATE_STORE.list_execution_steps(run_id)
+    steps = STATE_STORE.list_execution_steps(run_id)
+    if not steps and STATE_STORE.load_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    return steps
 
 
 @app.get("/api/workflows/{run_id}/node-events")
@@ -6363,9 +6683,12 @@ async def _decide_locked(
     _enforce_run_approval_role(result, actor_metadata)
     review_claim_owner: str | None = None
     if STATE_STORE is not None:
-        claim_state, reconciled_run = STATE_STORE.reconcile_model_review_claim(
-            run_id, datetime.now(UTC)
-        )
+        try:
+            claim_state, reconciled_run = STATE_STORE.reconcile_model_review_claim(
+                run_id, datetime.now(UTC)
+            )
+        except ContentPurgeRestoreBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if reconciled_run is not None:
             result = reconciled_run
         if claim_state == "active":
@@ -6441,6 +6764,8 @@ async def _decide_locked(
                     lease_owner=review_claim_owner,
                     now=datetime.now(UTC),
                 )
+            except ContentPurgeRestoreBlocked as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except WorkspaceModelCallQuotaExceeded as exc:
                 raise HTTPException(status_code=429, detail=str(exc)) from exc
             if not claimed:
@@ -6463,6 +6788,8 @@ async def _decide_locked(
                     limit=config.max_calls_per_day,
                     now=datetime.now(UTC),
                 )
+            except ContentPurgeRestoreBlocked as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except WorkspaceModelCallQuotaExceeded as exc:
                 raise HTTPException(status_code=429, detail=str(exc)) from exc
         starting_model_calls = result.model_calls
@@ -6593,22 +6920,25 @@ async def _decide_locked(
         decision_audit_metadata["model_calls_delta"] = (
             review_call_counter[0] - starting_model_calls
         )
-    saved = _save_run(
-        result,
-        expected_status="awaiting_human" if STATE_STORE is not None else None,
-        expected_approval_version=request.expected_version if STATE_STORE is not None else None,
-        audit_event=(
-            result.id,
-            result.case_id,
-            event_type,
-            decision_audit_metadata,
-        ),
-        model_review_claim=(
-            (review_claim_owner, review_call_counter[0] - starting_model_calls)
-            if review_claim_owner is not None
-            else None
-        ),
-    )
+    try:
+        saved = _save_run(
+            result,
+            expected_status="awaiting_human" if STATE_STORE is not None else None,
+            expected_approval_version=request.expected_version if STATE_STORE is not None else None,
+            audit_event=(
+                result.id,
+                result.case_id,
+                event_type,
+                decision_audit_metadata,
+            ),
+            model_review_claim=(
+                (review_claim_owner, review_call_counter[0] - starting_model_calls)
+                if review_claim_owner is not None
+                else None
+            ),
+        )
+    except ContentPurgeRestoreBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not saved:
         latest = STATE_STORE.load_run(run_id) if STATE_STORE is not None else None
         if latest is not None:

@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from .execution_plan import validate_execution_topology
+from .secret_sources import SecretSourceError, read_secret_from_env
 from .store import LOCAL_WORKSPACE_ID, configured_store_path
 from .workflow_definitions import (
     PublishedWorkflow,
@@ -558,7 +559,10 @@ def _postgres_workflow_registry_for_dsn(dsn: str, legacy_path: str):
 
 
 def configured_workflow_registry() -> Any:
-    postgres_url = os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip()
+    try:
+        postgres_url = read_secret_from_env("SUPPORT_WORKFLOW_DATABASE_URL")
+    except SecretSourceError as exc:
+        raise RuntimeError("PostgreSQL database configuration is invalid.") from exc
     if postgres_url:
         if os.getenv("PRIVATE_LOCAL_MODE", "").strip().lower() in {"1", "true", "yes"}:
             raise RuntimeError(

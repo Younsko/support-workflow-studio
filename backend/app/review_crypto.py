@@ -70,7 +70,11 @@ class ReviewEnvelopeBinding:
 
     def as_fields(self) -> dict[str, str | int]:
         """Return the protocol fields in their canonical semantic form."""
-        if self.approval_version < 1:
+        if (
+            isinstance(self.approval_version, bool)
+            or not isinstance(self.approval_version, int)
+            or self.approval_version < 0
+        ):
             raise ReviewEnvelopeInvalid("The review approval version is invalid.")
         for name, value in (
             ("workspace_id", self.workspace_id),

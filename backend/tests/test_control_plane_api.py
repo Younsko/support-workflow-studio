@@ -313,6 +313,32 @@ def test_control_plane_store_fails_closed_when_audit_secret_file_is_unavailable(
     assert "pseudonymization" in str(error.value.detail)
 
 
+def test_control_plane_rejects_runner_database_from_secret_file(
+    monkeypatch, tmp_path
+) -> None:
+    runner_dsn_file = tmp_path / "runner-database-url"
+    runner_dsn_file.write_text(
+        "postgresql://db.invalid/shared?sslmode=disable\n", encoding="utf-8"
+    )
+    monkeypatch.setenv(
+        "SUPPORT_CONTROL_PLANE_DATABASE_URL",
+        "postgresql://db.invalid/shared?sslmode=prefer",
+    )
+    monkeypatch.delenv("SUPPORT_WORKFLOW_DATABASE_URL", raising=False)
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL_FILE", str(runner_dsn_file))
+    monkeypatch.setenv("CONTROL_PLANE_AUDIT_HASH_KEY", "a" * 48)
+    monkeypatch.delenv("CONTROL_PLANE_AUDIT_HASH_KEY_FILE", raising=False)
+    app = create_control_plane_app()
+    request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
+
+    with pytest.raises(HTTPException) as error:
+        get_control_plane_store(request)
+
+    assert error.value.status_code == 503
+    assert "separate" in str(error.value.detail)
+    assert app.state.control_plane_store is None
+
+
 def test_audit_subject_reference_is_stable_keyed_and_does_not_expose_subject() -> None:
     store = object.__new__(PostgresControlPlaneStore)
     store.audit_hash_key = TEST_AUDIT_HASH_KEY
@@ -1509,3 +1535,74 @@ def test_runner_event_storage_report_is_workspace_scoped_and_payload_free(
     assert "PRIVATE-TICKET-ID" not in response.text
     assert "private-run-id" not in response.text
     assert "runner_id" not in report and "case_id" not in report
+
+
+def test_runner_session_authorizes_manage_retention_policy_for_owner_and_blocks_non_admins(
+    persisted_workspace_for_role_api_tests,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    fixture = persisted_workspace_for_role_api_tests
+    store: PostgresControlPlaneStore = fixture["store"]
+    workspace_id = str(fixture["workspace_id"])
+    runner_id = str(fixture["runner_id"])
+    owner: Principal = fixture["owner"]
+    members: dict[str, Principal] = fixture["members"]
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    monkeypatch.setenv(
+        "CONTROL_PLANE_SESSION_ISSUER", "https://control.example.test/runner-sessions"
+    )
+    monkeypatch.setenv("CONTROL_PLANE_SESSION_SIGNING_PRIVATE_KEY_PEM", pem)
+    monkeypatch.setenv("CONTROL_PLANE_SESSION_KEY_ID", "ret-key-1")
+    config = SessionSigningConfig.from_env()
+
+    app = create_control_plane_app(store=store)
+    client = TestClient(app)
+
+    exp = int(time()) + 600
+    owner_with_exp = Principal(subject=owner.subject, email=owner.email, expires_at=exp)
+    owner_grant = store.authorize_runner_session(workspace_id, runner_id, owner.subject)
+    owner_tok, _ = issue_workspace_session(
+        owner_with_exp,
+        workspace_id=workspace_id,
+        runner_id=runner_id,
+        role=owner_grant.role,
+        membership_generation=owner_grant.membership_generation,
+        config=config,
+    )
+    owner_authz = client.post(
+        "/api/v1/runner/session/authorize-action",
+        headers={"Authorization": f"Bearer {owner_tok}"},
+        json={"action": "manage_retention_policy"},
+    )
+    assert owner_authz.status_code == 200, owner_authz.text
+    assert owner_authz.json() == {"authorized": True, "role": "Owner"}
+
+    for role in ("Builder", "Operator", "Approver", "Viewer"):
+        principal = members[role]
+        principal_with_exp = Principal(
+            subject=principal.subject, email=principal.email, expires_at=exp
+        )
+        grant = store.authorize_runner_session(workspace_id, runner_id, principal.subject)
+        tok, _ = issue_workspace_session(
+            principal_with_exp,
+            workspace_id=workspace_id,
+            runner_id=runner_id,
+            role=grant.role,
+            membership_generation=grant.membership_generation,
+            config=config,
+        )
+        denied = client.post(
+            "/api/v1/runner/session/authorize-action",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"action": "manage_retention_policy"},
+        )
+        assert denied.status_code == 403, f"Role {role} should be denied manage_retention_policy"

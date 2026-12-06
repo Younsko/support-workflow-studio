@@ -75,7 +75,14 @@ Only configure SMTP (`CONTROL_PLANE_PUBLIC_URL`, `CONTROL_PLANE_MAIL_FROM`, and 
 
 ## Optional PostgreSQL runner
 
-The default Compose command above uses SQLite for a quick local preview. For a fresh single-host runner with Postgres-backed cases, runs, leases, journals, outbox, monitor state, and workflow definitions, copy `.env.example` to the ignored `.env` file, set `SUPPORT_WORKFLOW_POSTGRES_PASSWORD` to a URL-safe random value (for example, generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`), then start the overlay:
+The default Compose command above uses SQLite for a quick local preview. For a fresh single-host runner with Postgres-backed cases, runs, leases, journals, outbox, monitor state, and workflow definitions, create the two runner database secret files before starting the overlay. The database password stays in a file, and the URL file is read by the runner from `/run/secrets`:
+
+```powershell
+New-Item -ItemType Directory -Force .\secrets | Out-Null
+python -c "from pathlib import Path; import secrets; p=secrets.token_urlsafe(32); Path('secrets/support-workflow-postgres-password').write_text(p, encoding='utf-8'); Path('secrets/support-workflow-database-url').write_text(f'postgresql://support_workflow:{p}@support-workflow-postgres:5432/support_workflow', encoding='utf-8')"
+```
+
+This uses the default database name and user in `.env.example`; change the URL if you customize those non-secret values. Keep `./secrets` outside source control and use a deployment secret manager for production. Then start the overlay:
 
 ```powershell
 docker compose -f compose.yaml -f compose.postgres.yaml up --build --detach
@@ -92,6 +99,11 @@ Compose can read supported API credentials from customer-managed files under the
 | Credential | Host file | `.env` variable |
 | --- | --- | --- |
 | Primary model API key | `secrets/model_api_key` | `MODEL_API_KEY_FILE=/run/secrets/model_api_key` |
+| Groq API key | `secrets/groq_api_key` | `GROQ_API_KEY_FILE=/run/secrets/groq_api_key` |
+| Ollama Cloud API key | `secrets/ollama_api_key` | `OLLAMA_API_KEY_FILE=/run/secrets/ollama_api_key` |
+| Runner audit hash key | `secrets/runner-audit-hash-key` | `SUPPORT_RUNNER_AUDIT_HASH_KEY_FILE=/run/secrets/runner-audit-hash-key` |
+| Runner Postgres password | `secrets/support-workflow-postgres-password` | Read by Postgres image through `POSTGRES_PASSWORD_FILE` in the Postgres overlay |
+| Runner Postgres URL | `secrets/support-workflow-database-url` | Read by runner through `SUPPORT_WORKFLOW_DATABASE_URL_FILE` in the Postgres overlay |
 | Council model API key | `secrets/council_api_key` | `COUNCIL_API_KEY_FILE=/run/secrets/council_api_key` |
 | Judge model API key | `secrets/judge_api_key` | `JUDGE_API_KEY_FILE=/run/secrets/judge_api_key` |
 | Jira Service Management API token | `secrets/jsm_api_token` | `JSM_API_TOKEN_FILE=/run/secrets/jsm_api_token` |
@@ -107,7 +119,7 @@ Set-Content -NoNewline secrets/model_api_key 'your-key'
 
 In the ignored project `.env`, set `MODEL_API_KEY_FILE=/run/secrets/model_api_key` (or uncomment the matching example in `.env.example` when making a local `.env` copy). Then start or recreate the service with `docker compose up --build --detach`. Do not also set the matching value variable (such as `MODEL_API_KEY`) in the host `.env`; a file source and a non-empty value source conflict. Keep credentials out of `.env.example`, Compose output, logs, screenshots, and source control. The root `secrets/` directory is ignored by Git. These mounts are customer-controlled files on the self-hosted machine; protect them with appropriate host filesystem permissions and backups.
 
-The Setup UI never displays secret-file paths or values. A mounted credential is available to the backend only through its configured environment variable and file path. The application reads the file as a bounded UTF-8 secret and removes surrounding whitespace. Changing a file requires recreating the container for a reliable refresh. This file-mount path is for the listed model and connector credentials; other settings remain configured through their documented environment variables or Setup.
+The Setup UI never displays secret-file paths or values. A mounted credential is available to the backend only through its configured environment variable and file path. The application reads supported `*_FILE` settings as bounded UTF-8 secrets and removes surrounding whitespace. Changing a file requires recreating the container for a reliable refresh. Other settings remain configured through their documented environment variables or Setup.
 
 ## Optional workspace sign-in
 
@@ -115,7 +127,7 @@ In the control-plane **Runners** view, save the runner's public application URL 
 
 The control-plane console can enroll a runner for one workspace. To connect this Compose runner, put the following values in the host project's ignored `.env` file before starting it: `SUPPORT_RUNNER_AUTH_ENABLED=true`, `SUPPORT_WORKSPACE_ID`, `SUPPORT_RUNNER_ID`, `SUPPORT_CONTROL_PLANE_API_URL`, `SUPPORT_RUNNER_SESSION_ISSUER`, `SUPPORT_RUNNER_SESSION_JWKS_URI`, `SUPPORT_RUNNER_ALLOWED_HOSTS`, `SUPPORT_RUNNER_ALLOWED_ORIGINS`, and a stable random `SUPPORT_RUNNER_AUDIT_HASH_KEY` of at least 32 bytes. `compose.yaml` passes these values to the container. The identity issuer, JWKS URI, control-plane API URL, runner hostname, and browser origin must match the deployed HTTPS endpoints. Keep the browser and runner origins explicitly allowlisted. The reverse proxy must forward the `Authorization` header to the runner for validation, redact it from access/error logs, and expose only the intended runner paths.
 
-After creating the runner enrollment in the control-plane console, copy its one-time credential directly into the runner's **Setup → Runner connection** field. The runner stores it in the ignored local settings file and uses it for metadata-only heartbeat and audit delivery. Add the support app's HTTPS origin to the control plane's `CONTROL_PLANE_ALLOWED_ORIGINS`, and allow the identity provider's discovery, token, and JWKS endpoints to be called from the browser origin. Keep `SUPPORT_RUNNER_AUTH_ENABLED` off until all identity and origin settings are correct; an enabled but incomplete configuration fails closed at startup. Each installation is bound to one workspace and runner. This experimental path does not provide hosted multi-tenant routing, encrypted browser-to-runner relay, automatic credential renewal, or production deployment hardening.
+After creating the runner enrollment in the control-plane console, copy its one-time credential directly into the runner's **Setup → Runner connection** field. The runner stores it in the ignored local settings file and uses it for metadata-only heartbeat and audit delivery. Add the support app's HTTPS origin to the control plane's `CONTROL_PLANE_ALLOWED_ORIGINS`, and allow the identity provider's discovery, token, and JWKS endpoints to be called from the browser origin. Keep `SUPPORT_RUNNER_AUTH_ENABLED` off until all identity and origin settings are correct; an enabled but incomplete configuration fails closed at startup. Each installation is bound to one workspace and runner. This experimental path does not provide hosted multi-tenant routing, centralized secret delivery, or production deployment hardening. Encrypted browser-to-runner review and an opaque control-plane relay are implemented, but they still need validation in an authenticated browser deployment. Credential renewal behavior depends on runner enrollment mode; deployment-injected credentials remain deployment-managed.
 
 The Setup screen writes operator settings to `settings.env` inside the named `workflow-state` volume; SQLite workflow state uses that same volume. The container root filesystem stays read-only. Keep the Docker volume within the intended local trust boundary, back it up before upgrades, and use the documented offline SQLite backup/restore procedure.
 
@@ -134,6 +146,6 @@ To build a fresh image after pulling code, run `docker compose build --pull` and
 
 - The default Compose command uses SQLite. The optional [`compose.postgres.yaml`](../compose.postgres.yaml) overlay starts a persistent single-host PostgreSQL service for runtime and workflow-definition state; it has not been started or tested against a live engine in this environment.
 - The Setup UI persists its credentials in the local Docker volume. They are not included in the image or committed configuration; protect Docker volume access as local secret access.
-- The workflow-definition registry uses SQLite by default. If `SUPPORT_WORKFLOW_DATABASE_URL` is configured for a separate runner deployment, the registry is stored in that Postgres database and imports existing SQLite definitions once into an empty registry; this Compose preview does not configure Postgres. The app's caches and monitor locks remain in process.
+- The workflow-definition registry uses SQLite by default. If `SUPPORT_WORKFLOW_DATABASE_URL` or its supported file source is configured for a separate runner deployment, the registry is stored in that Postgres database and imports existing SQLite definitions once into an empty registry; the optional Postgres overlay configures the runner from a mounted URL file. The app's caches and monitor locks remain in process.
 - With the default settings, the app has no sign-in and is reachable only from the same machine. Do not publish port 8000 on a network interface.
-- OIDC authentication, route roles, runner enrollment, heartbeat, and allowlisted audit-metadata delivery are optional experimental features. Audit synchronization sends run/case identifiers and lifecycle decisions, but not ticket text, drafts, evidence, secrets, or outbox lease tokens. Secret delivery, end-to-end encrypted review, remote deployment hardening, automated credential renewal, Postgres backup/restore, and production SLOs remain unimplemented.
+- OIDC authentication, route roles, runner enrollment, heartbeat, and allowlisted audit-metadata delivery are optional experimental features. Audit synchronization sends run/case identifiers and lifecycle decisions, but not ticket text, drafts, evidence, secrets, or outbox lease tokens. End-to-end encrypted review and an opaque control-plane relay are implemented as experimental paths, but authenticated-browser deployment validation remains outstanding. Centralized secret delivery, remote deployment hardening, automated credential renewal, Postgres backup/restore, and production SLOs remain unimplemented.

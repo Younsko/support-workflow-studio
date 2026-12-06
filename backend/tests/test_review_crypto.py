@@ -281,3 +281,49 @@ def test_python_verifies_private_review_request_signature_from_browser_webcrypto
     assert verify_review_request_signature(
         public_key=public_key, signature=signature, binding=binding
     )
+
+
+def test_review_envelope_binding_accepts_zero_and_rejects_negative_or_bool() -> None:
+    serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
+    ec = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ec")
+    device = ec.generate_private_key(ec.SECP256R1())
+    public_bytes = device.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    now = datetime.now(UTC)
+    zero_binding = ReviewEnvelopeBinding(
+        workspace_id="workspace-1",
+        runner_id="runner-1",
+        member_id="member-1",
+        device_id="device-1",
+        run_id="run-1",
+        approval_version=0,
+        source_snapshot_hash="a" * 64,
+        request_id="b" * 32,
+        expires_at=now + timedelta(seconds=60),
+    )
+    envelope = create_review_envelope(
+        browser_public_key=public_bytes,
+        binding=zero_binding,
+        payload={"ticket": "initial", "draft": "Unedited initial draft."},
+    )
+    assert decrypt_review_envelope_for_test(
+        browser_private_key=device,
+        envelope=envelope,
+        expected_binding=zero_binding,
+    ) == {"ticket": "initial", "draft": "Unedited initial draft."}
+
+    for bad_version in (-1, False, True):
+        bad_binding = ReviewEnvelopeBinding(
+            workspace_id="workspace-1",
+            runner_id="runner-1",
+            member_id="member-1",
+            device_id="device-1",
+            run_id="run-1",
+            approval_version=bad_version,  # type: ignore[arg-type]
+            source_snapshot_hash="a" * 64,
+            request_id="b" * 32,
+            expires_at=now + timedelta(seconds=60),
+        )
+        with pytest.raises(ReviewEnvelopeInvalid, match="approval version"):
+            bad_binding.as_fields()

@@ -99,6 +99,33 @@ def test_backup_cli_refuses_sqlite_fallback_when_postgres_is_active(
 
 
 @pytest.mark.parametrize("command", ["create", "restore"])
+def test_backup_cli_detects_file_backed_postgres_dsn(
+    command: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "snapshot.sqlite3"
+    dsn_file = tmp_path / "database-url"
+    dsn_file.write_text("postgresql://db.example.test/support\n", encoding="utf-8")
+    monkeypatch.delenv("SUPPORT_WORKFLOW_DATABASE_URL", raising=False)
+    monkeypatch.setenv("SUPPORT_WORKFLOW_DATABASE_URL_FILE", str(dsn_file))
+    monkeypatch.setattr(sys, "argv", ["app.backup", command, str(destination)])
+    monkeypatch.setattr(
+        backup_cli,
+        "create_backup",
+        lambda *_args, **_kwargs: pytest.fail("SQLite backup must be blocked before file access"),
+    )
+    monkeypatch.setattr(
+        backup_cli,
+        "restore_backup",
+        lambda *_args, **_kwargs: pytest.fail("SQLite restore must be blocked before file access"),
+    )
+
+    with pytest.raises(SystemExit, match="PostgreSQL is the active runner store"):
+        backup_cli.main()
+
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("command", ["create", "restore"])
 def test_backup_cli_requires_explicit_sqlite_only_opt_in_for_postgres(
     command: str, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -118,4 +145,33 @@ def test_backup_cli_requires_explicit_sqlite_only_opt_in_for_postgres(
 
     assert backup_cli.main() == 0
     assert destination.is_file()
+
+
+def test_backup_and_restore_reject_source_and_destination_symlinks(tmp_path) -> None:
+    source = tmp_path / "state.sqlite3"
+    store = LocalStore(source)
+    case = demo_cases()[0]
+    store.save_case(case)
+    backup = create_backup(source, tmp_path / "snapshot.sqlite3")
+
+    source_link = tmp_path / "source-link.sqlite3"
+    backup_link = tmp_path / "backup-link.sqlite3"
+    dest_target = tmp_path / "dest-target.sqlite3"
+    dest_link = tmp_path / "dest-link.sqlite3"
+    try:
+        source_link.symlink_to(source)
+        backup_link.symlink_to(backup)
+        dest_link.symlink_to(dest_target)
+    except OSError as exc:
+        pytest.skip(f"Symlink creation unavailable in current test environment: {exc}")
+
+    with pytest.raises(ValueError, match="source symlink"):
+        create_backup(source_link, tmp_path / "from-sym-src.sqlite3")
+    with pytest.raises(ValueError, match="source symlink"):
+        restore_backup(backup_link, tmp_path / "from-sym-bak.sqlite3")
+    with pytest.raises(ValueError, match="destination symlink"):
+        create_backup(source, dest_link)
+    with pytest.raises(ValueError, match="destination symlink"):
+        restore_backup(backup, dest_link)
+    assert not dest_target.exists()
 

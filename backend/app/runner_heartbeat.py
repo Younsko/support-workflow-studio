@@ -15,6 +15,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .http_ssl import ssl_verify_context
+from .secret_sources import SecretSourceError, read_secret_from_env
+
 _RUNNER_ID = re.compile(r"^[a-f0-9]{32}$")
 _RUNNER_TOKEN = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _LOGGER = logging.getLogger(__name__)
@@ -33,7 +36,10 @@ class RunnerHeartbeatConfig:
 
     @classmethod
     def from_env(cls) -> RunnerHeartbeatConfig | None:
-        token = os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN", "").strip()
+        try:
+            token = read_secret_from_env("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN")
+        except SecretSourceError as exc:
+            raise RunnerHeartbeatConfigurationError("The runner credential source is invalid.") from exc
         if not token:
             return None
         return cls.from_values(
@@ -137,6 +143,7 @@ async def heartbeat_once(
             timeout=httpx.Timeout(5.0, connect=2.0),
             follow_redirects=False,
             trust_env=False,
+            verify=ssl_verify_context(),
             transport=transport,
         ) as client:
             response = await client.post(
@@ -187,7 +194,11 @@ async def heartbeat_once(
         last_success_at=datetime.now(UTC).isoformat(),
         last_error=None,
     )
-    pending = os.getenv("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN_PENDING", "").strip()
+    try:
+        pending = read_secret_from_env("SUPPORT_CONTROL_PLANE_RUNNER_TOKEN_PENDING")
+    except SecretSourceError:
+        state.update(status="renewal_required", last_error="Runner credential renewal secret is unavailable.")
+        return
     renewal_due = payload.get("credential_renewal_due") is True
     if renewal_due or pending:
         if not pending:
@@ -217,6 +228,7 @@ async def heartbeat_once(
                 timeout=httpx.Timeout(5.0, connect=2.0),
                 follow_redirects=False,
                 trust_env=False,
+                verify=ssl_verify_context(),
                 transport=transport,
             ) as client:
                 renewed = await client.post(

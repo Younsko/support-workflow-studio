@@ -10,6 +10,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
       POSTGRES_TEST_URL: postgresql://postgres:${{ github.run_id }}-${{ github.run_attempt }}@localhost:5432/support_workflow_test
     services:
@@ -45,16 +46,18 @@ jobs:
         run: python -m ruff check backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Require PostgreSQL integration-test configuration
         run: test -n "$POSTGRES_TEST_URL"
-      - name: Run backend tests
-        run: python -m pytest -q
-      - name: Check Python compilation
-        run: python -m compileall -q backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+      - name: Run backend tests
+        run: python -m pytest -q backend/tests
+      - name: Run end-to-end workflow and security suite
+        run: python -m pytest -q tests_e2e
+      - name: Check Python compilation
+        run: python -m compileall -q backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Verify runner proxy trust configuration
         run: |
           set -euo pipefail
@@ -68,13 +71,27 @@ jobs:
           explicit_ips="$(SUPPORT_TRUSTED_PROXY_IPS=192.0.2.10,192.0.2.11 docker compose config --format json | read_forwarded_allow_ips)"
           test "$explicit_ips" = "192.0.2.10,192.0.2.11"
       - name: Verify optional PostgreSQL Compose overlay
-        env:
-          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: "compose-${{ github.run_id }}-${{ github.run_attempt }}"
         run: |
           set -euo pipefail
           docker compose -f compose.yaml -f compose.postgres.yaml config --quiet
-          docker compose -f compose.yaml -f compose.postgres.yaml config --format json \
-            | python -c 'import json, sys; config=json.load(sys.stdin); app=config["services"]["support-workflow-studio"]; db=config["services"]["support-workflow-postgres"]; assert not db.get("ports"), "Postgres must not publish a host port"; assert "@support-workflow-postgres:5432/" in app["environment"]["SUPPORT_WORKFLOW_DATABASE_URL"], "Runner DSN must use the private Compose service"; assert app["depends_on"]["support-workflow-postgres"]["condition"] == "service_healthy", "Runner must wait for Postgres health"'
+          docker compose -f compose.yaml -f compose.postgres.yaml config --format json > "$RUNNER_TEMP/runner-postgres-compose.json"
+          python - "$RUNNER_TEMP/runner-postgres-compose.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              config = json.load(source)
+          services = config["services"]
+          app = services["support-workflow-studio"]
+          db = services["support-workflow-postgres"]
+          assert not db.get("ports"), "Postgres must not publish a host port"
+          assert app["environment"].get("SUPPORT_WORKFLOW_DATABASE_URL_FILE") == "/run/secrets/support-workflow-database-url"
+          assert not app["environment"].get("SUPPORT_WORKFLOW_DATABASE_URL"), "Runner DSN content must not enter Compose environment"
+          assert db["environment"].get("POSTGRES_PASSWORD_FILE") == "/run/secrets/support-workflow-postgres-password"
+          for service in (app, db):
+              assert any(mount.get("target") == "/run/secrets" and mount.get("read_only") for mount in service.get("volumes", [])), "Database secrets must be mounted read only"
+          assert app["depends_on"]["support-workflow-postgres"]["condition"] == "service_healthy", "Runner must wait for Postgres health"
+          PY
       - name: Verify optional local Ollama Compose overlay
         run: |
           set -euo pipefail
@@ -83,7 +100,6 @@ jobs:
             | python -c 'import json, sys; config=json.load(sys.stdin); services=config["services"]; app=services["support-workflow-studio"]; ollama=services["ollama"]; assert ollama["image"]=="ollama/ollama:0.40.18", "Ollama image must be pinned"; assert not ollama.get("ports"), "Ollama must not publish a host port"; assert app["environment"]["SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED"]=="true", "Compose alias support must be explicit"; assert app["depends_on"]["ollama"]["condition"]=="service_healthy", "Runner must wait for Ollama health"; assert "ollama-private" in app["networks"] and "ollama-egress" not in app["networks"], "Runner must use the isolated model network and not the model egress network"; assert config["networks"]["ollama-private"].get("internal") is True, "Model access network must be internal"; assert "ollama-models" in [volume["source"] for volume in ollama["volumes"]], "Model weights must persist in a named volume"'
       - name: Verify combined runner, Ollama and control-plane Compose overlays
         env:
-          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: "runner-${{ github.run_id }}-${{ github.run_attempt }}"
           CONTROL_PLANE_OIDC_ISSUER: https://identity.example.test/
           CONTROL_PLANE_OIDC_AUDIENCE: support-workflow-studio-api
           CONTROL_PLANE_OIDC_JWKS_URI: https://identity.example.test/.well-known/jwks.json
@@ -95,12 +111,52 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f compose.yaml -f compose.postgres.yaml -f compose.ollama.yaml -f compose.control-plane.yaml config --quiet
-          docker compose -f compose.yaml -f compose.postgres.yaml -f compose.ollama.yaml -f compose.control-plane.yaml config --format json \
-            | python -c 'import json, sys; config=json.load(sys.stdin); services=config["services"]; runner=services["support-workflow-studio"]; control=services["support-workflow-control-plane"]; runner_db=services["support-workflow-postgres"]; control_db=services["support-workflow-control-plane-postgres"]; ollama=services["ollama"]; assert not runner_db.get("ports") and not control_db.get("ports") and not ollama.get("ports"), "Databases and Ollama must not publish host ports"; assert "@support-workflow-postgres:5432/" in runner["environment"]["SUPPORT_WORKFLOW_DATABASE_URL"], "Runner must use its private database"; assert control["environment"]["SUPPORT_CONTROL_PLANE_DATABASE_URL_FILE"]=="/run/secrets/control-plane-database-url", "Control-plane database URL must be read from a mounted secret"; assert "SUPPORT_CONTROL_PLANE_DATABASE_URL" not in control["environment"], "Control-plane database URL content must not enter Compose environment"; assert control_db["environment"]["POSTGRES_PASSWORD_FILE"]=="/run/secrets/control-plane-postgres-password", "Control-plane database password must be read from a mounted secret"; assert any(mount.get("target")=="/run/secrets" and mount.get("read_only") for mount in control_db["volumes"]), "Control-plane database secrets must be mounted read only"; assert set(runner["depends_on"]) == {"support-workflow-postgres", "ollama"}, "Runner must wait for both private dependencies"; assert runner["depends_on"]["ollama"]["condition"] == "service_healthy", "Runner must wait for Ollama health"; assert runner["environment"]["SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED"] == "true", "Compose alias support must be explicit"; assert "ollama-private" in runner["networks"] and "ollama-egress" not in runner["networks"], "Runner must not use Ollama model-download egress network"; assert config["networks"]["ollama-private"].get("internal") is True, "Runner-to-Ollama network must be internal"; assert "ollama-private" in ollama["networks"] and "ollama-egress" in ollama["networks"], "Ollama must have private runner access and a separate model-download network"; assert "ollama-models" in [volume["source"] for volume in ollama["volumes"]], "Model weights must persist in a named volume"; port=control["ports"][0]; assert port.get("host_ip")=="127.0.0.1" and port.get("published")=="8001" and port.get("target")==8001, "Control plane must bind only to loopback behind a proxy"; assert control["depends_on"]["support-workflow-control-plane-postgres"]["condition"] == "service_healthy", "Control plane must wait for its database"; assert any(mount.get("target")=="/run/secrets" and mount.get("read_only") for mount in control["volumes"]), "Signing key mount must be read only"; assert control["environment"]["CONTROL_PLANE_AUDIT_HASH_KEY_FILE"]=="/run/secrets/control-plane-audit-hash-key", "Audit key must be read from a mounted file"; assert "CONTROL_PLANE_AUDIT_HASH_KEY" not in control["environment"], "Audit key content must not enter Compose environment"; assert control["environment"]["FORWARDED_ALLOW_IPS"]!="*", "Forwarded headers must not trust arbitrary proxies"; assert control["read_only"] and "ALL" in control["cap_drop"] and "no-new-privileges:true" in control["security_opt"], "Control-plane container hardening is required"'
+          docker compose -f compose.yaml -f compose.postgres.yaml -f compose.ollama.yaml -f compose.control-plane.yaml config --format json > "$RUNNER_TEMP/combined-compose.json"
+          python - "$RUNNER_TEMP/combined-compose.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              config = json.load(source)
+          services = config["services"]
+          runner = services["support-workflow-studio"]
+          control = services["support-workflow-control-plane"]
+          runner_db = services["support-workflow-postgres"]
+          control_db = services["support-workflow-control-plane-postgres"]
+          ollama = services["ollama"]
+          assert not runner_db.get("ports") and not control_db.get("ports") and not ollama.get("ports"), "Databases and Ollama must not publish host ports"
+          assert runner["environment"].get("SUPPORT_WORKFLOW_DATABASE_URL_FILE") == "/run/secrets/support-workflow-database-url"
+          assert not runner["environment"].get("SUPPORT_WORKFLOW_DATABASE_URL"), "Runner DSN content must not enter Compose environment"
+          assert control["environment"]["SUPPORT_CONTROL_PLANE_DATABASE_URL_FILE"] == "/run/secrets/control-plane-database-url"
+          assert "SUPPORT_CONTROL_PLANE_DATABASE_URL" not in control["environment"], "Control-plane database URL content must not enter Compose environment"
+          assert control_db["environment"]["POSTGRES_PASSWORD_FILE"] == "/run/secrets/control-plane-postgres-password"
+          assert any(mount.get("target") == "/run/secrets" and mount.get("read_only") for mount in runner["volumes"])
+          assert any(mount.get("target") == "/run/secrets" and mount.get("read_only") for mount in runner_db["volumes"])
+          assert any(mount.get("target") == "/run/secrets" and mount.get("read_only") for mount in control["volumes"])
+          assert any(mount.get("target") == "/run/secrets" and mount.get("read_only") for mount in control_db["volumes"])
+          assert set(runner["depends_on"]) == {"support-workflow-postgres", "ollama"}, "Runner must wait for both private dependencies"
+          assert runner["depends_on"]["support-workflow-postgres"]["condition"] == "service_healthy"
+          assert runner["depends_on"]["ollama"]["condition"] == "service_healthy", "Runner must wait for Ollama health"
+          assert runner["environment"]["SUPPORT_OLLAMA_COMPOSE_ENDPOINT_ENABLED"] == "true"
+          assert "ollama-private" in runner["networks"] and "ollama-egress" not in runner["networks"]
+          assert config["networks"]["ollama-private"].get("internal") is True
+          assert "ollama-private" in ollama["networks"] and "ollama-egress" in ollama["networks"]
+          assert "ollama-models" in [volume["source"] for volume in ollama["volumes"]]
+          port = control["ports"][0]
+          assert port.get("host_ip") == "127.0.0.1" and port.get("published") == "8001" and port.get("target") == 8001
+          assert control["depends_on"]["support-workflow-control-plane-postgres"]["condition"] == "service_healthy"
+          assert control["environment"]["CONTROL_PLANE_AUDIT_HASH_KEY_FILE"] == "/run/secrets/control-plane-audit-hash-key"
+          assert "CONTROL_PLANE_AUDIT_HASH_KEY" not in control["environment"]
+          assert control["environment"]["FORWARDED_ALLOW_IPS"] != "*"
+          assert control["read_only"] and "ALL" in control["cap_drop"] and "no-new-privileges:true" in control["security_opt"]
+          PY
       - name: Build and smoke-test the local container
         run: |
+          secrets_dir="$GITHUB_WORKSPACE/secrets"
+          mkdir -p "$secrets_dir"
           cleanup() {
             docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+            rmdir "$secrets_dir" 2>/dev/null || true
           }
           trap cleanup EXIT
           docker compose config --quiet
@@ -155,15 +211,22 @@ jobs:
           PY
           python backend/scripts/smoke_demo_workflow.py --base-url http://127.0.0.1:8000
       - name: Smoke-test PostgreSQL runner persistence in Compose
-        env:
-          SUPPORT_WORKFLOW_POSTGRES_PASSWORD: "compose-${{ github.run_id }}-${{ github.run_attempt }}"
         run: |
           set -euo pipefail
           compose=(docker compose --project-name support-workflow-postgres-ci -f compose.yaml -f compose.postgres.yaml)
+          secrets_dir="$GITHUB_WORKSPACE/secrets"
+          mkdir -p "$secrets_dir"
           cleanup_postgres_runner() {
             "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+            rm -f "$secrets_dir/support-workflow-postgres-password" "$secrets_dir/support-workflow-database-url"
+            rmdir "$secrets_dir" 2>/dev/null || true
           }
           trap cleanup_postgres_runner EXIT
+          postgres_password="$(openssl rand -hex 32)"
+          printf '%s' "$postgres_password" > "$secrets_dir/support-workflow-postgres-password"
+          printf 'postgresql://support_workflow:%s@support-workflow-postgres:5432/support_workflow' "$postgres_password" > "$secrets_dir/support-workflow-database-url"
+          chmod 0444 "$secrets_dir/support-workflow-postgres-password" "$secrets_dir/support-workflow-database-url"
+          unset postgres_password
           "${compose[@]}" up --build --detach
           python - <<'PY'
           import json

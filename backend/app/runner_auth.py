@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .control_plane.session_tokens import SessionTokenInvalid, verify_workspace_session
 from .runner_identity import RunnerIdentity
+from .secret_sources import SecretSourceError, read_secret_from_env
 
 _OWNER_ADMIN = frozenset({"Owner", "Admin"})
 _WORKFLOW_BUILDERS = frozenset({"Owner", "Admin", "Builder"})
@@ -88,7 +89,10 @@ class RunnerAuthConfig:
             raise RunnerAuthConfigurationError(
                 "SUPPORT_RUNNER_ALLOWED_ORIGINS must list exact browser origins."
             )
-        audit_hash_secret = os.getenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", "")
+        try:
+            audit_hash_secret = read_secret_from_env("SUPPORT_RUNNER_AUDIT_HASH_KEY")
+        except SecretSourceError as exc:
+            raise RunnerAuthConfigurationError("SUPPORT_RUNNER_AUDIT_HASH_KEY source is invalid.") from exc
         if len(audit_hash_secret.encode("utf-8")) < 32:
             raise RunnerAuthConfigurationError(
                 "SUPPORT_RUNNER_AUDIT_HASH_KEY must contain at least 32 UTF-8 bytes."
@@ -251,7 +255,7 @@ def required_roles(method: str, path: str) -> frozenset[str] | None:
 
     if normalized_path == "/api/setup" or normalized_path.startswith("/api/setup/"):
         return _OWNER_ADMIN
-    if normalized_path == "/api/retention/policy":
+    if normalized_path in {"/api/retention/policy", "/api/retention/purge"}:
         return _OWNER_ADMIN
     if normalized_path == "/api/review/envelopes":
         return _ALL_ROLES
@@ -306,7 +310,9 @@ def required_action(method: str, path: str) -> str | None:
         return "read_support_data"
     if normalized_path == "/api/setup" or normalized_path.startswith("/api/setup/"):
         return "manage_connections"
-    if method == "PUT" and normalized_path == "/api/retention/policy":
+    if (method == "PUT" and normalized_path == "/api/retention/policy") or (
+        method == "POST" and normalized_path == "/api/retention/purge"
+    ):
         return "manage_retention_policy"
     if re.fullmatch(r"/api/workflows/[^/]+/decision", normalized_path):
         return "approve_draft"

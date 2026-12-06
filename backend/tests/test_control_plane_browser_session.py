@@ -514,3 +514,28 @@ def test_browser_callback_rejects_plain_http_for_non_loopback_host(verified_iden
 
     assert response.status_code == 403
     assert CONTROL_PLANE_SESSION_COOKIE not in response.headers.get("set-cookie", "")
+
+
+def test_browser_refresh_returns_429_with_retry_after_header_when_rate_limited(
+    monkeypatch, verified_identity
+):
+    from app.control_plane.store import RateLimitExceeded
+
+    def rate_limited(_source: str, **_kwargs):
+        raise RateLimitExceeded(42)
+
+    monkeypatch.setattr(
+        control_api,
+        "get_control_plane_store",
+        lambda _request: SimpleNamespace(consume_oidc_auth_attempt=rate_limited),
+    )
+    client = TestClient(create_control_plane_app(), base_url="https://control.example.test")
+    client.cookies.set(CONTROL_PLANE_REFRESH_COOKIE, "refresh-token-value")
+
+    response = client.post(
+        "/api/v1/auth/refresh",
+        headers={"Origin": "https://control.example.test"},
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "42"

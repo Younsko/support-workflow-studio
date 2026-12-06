@@ -81,14 +81,14 @@ class ProviderConfig:
     @classmethod
     def from_env(cls) -> ProviderConfig:
         explicit_provider = os.getenv("MODEL_PROVIDER", "").strip().lower()
-        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        groq_key = read_secret_from_env("GROQ_API_KEY")
         provider = explicit_provider or "demo"
         base_url = os.getenv("MODEL_BASE_URL", "").strip().rstrip("/")
         if provider == "openai-compatible" and not base_url and groq_key:
             base_url = "https://api.groq.com/openai/v1"
         groq_endpoint = (urlparse(base_url).hostname or "").casefold() == "api.groq.com"
         api_key = read_secret_from_env("MODEL_API_KEY")
-        ollama_cloud_key = os.getenv("OLLAMA_API_KEY", "").strip()
+        ollama_cloud_key = read_secret_from_env("OLLAMA_API_KEY")
         if (
             not api_key
             and provider == "openai-compatible"
