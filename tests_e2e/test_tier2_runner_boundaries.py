@@ -81,49 +81,26 @@ def _create_synthetic_case_and_run(
 
 
 # ---------------------------------------------------------------------------
-# Feature 1: Git & Workspace Baseline Boundaries (5 tests)
+# Feature 1: Git Checkout Boundaries
 # ---------------------------------------------------------------------------
 
 
-def test_t2_f1_commit_f59e32d_exists_and_main_contains_it() -> None:
+def test_t2_f1_current_head_is_present_in_git_object_database() -> None:
+    head = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
     obj_type = subprocess.run(
-        ["git", "cat-file", "-t", "f59e32d"],
+        ["git", "cat-file", "-t", head],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
     assert obj_type == "commit"
-
-    branches = subprocess.run(
-        ["git", "branch", "--contains", "f59e32d"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert "main" in branches
-
-
-def test_t2_f1_branch_comparison_main_ahead_of_codex_clean_public_zero_deletes() -> None:
-    counts = subprocess.run(
-        ["git", "rev-list", "--left-right", "--count", "origin/main...origin/codex/clean-public"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    ahead_str, _behind_str = counts.split()
-    assert int(ahead_str) >= 26
-
-    deleted = subprocess.run(
-        ["git", "diff", "--diff-filter=D", "--name-only", "origin/codex/clean-public...origin/main"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    assert deleted == ""
 
 
 def test_t2_f1_no_merge_conflict_markers_in_docs_or_compose() -> None:

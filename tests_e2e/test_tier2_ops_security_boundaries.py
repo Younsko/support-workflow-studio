@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import shutil
 import sqlite3
@@ -466,6 +467,8 @@ def test_t2_f9_postgres_backup_live_create_and_restore_roundtrip(
             f"{parsed.hostname}:{parsed.port or 5432}:*:{parsed.username}:{parsed.password or ''}\n",
             encoding="utf-8",
         )
+        if os.name != "nt":
+            pg_pass_file.chmod(0o600)
         dump_path = tmp_path / "pg.dump"
         env = {"PGSERVICEFILE": str(pg_service_file), "PGPASSFILE": str(pg_pass_file)}
         create_res = run_cli(
@@ -1436,6 +1439,9 @@ def test_t2_f12_m3_control_plane_relay_rejects_non_member_and_leaks_zero_canary(
         runner_headers = {"Authorization": f"Bearer {session_tok}"}
 
         with runner.client() as r_client:
+            r_client.cookies.set(
+                "__Host-sws-runner-session", session_tok, secure=True
+            )
             member_id = r_client.get("/api/auth/session", headers=runner_headers).json()[
                 "member_id"
             ]

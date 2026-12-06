@@ -46,18 +46,18 @@ jobs:
         run: python -m ruff check backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Require PostgreSQL integration-test configuration
         run: test -n "$POSTGRES_TEST_URL"
-      - name: Run backend tests
-        run: python -m pytest -q
-      - name: Run end-to-end workflow and security suite
-        run: python -m pytest -q tests_e2e
-      - name: Check Python compilation
-        run: python -m compileall -q backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+      - name: Run backend tests
+        run: python -m pytest -q backend/tests
+      - name: Run end-to-end workflow and security suite
+        run: python -m pytest -q tests_e2e
+      - name: Check Python compilation
+        run: python -m compileall -q backend/app backend/tests backend/scripts/smoke_postgres_multiworker.py
       - name: Verify runner proxy trust configuration
         run: |
           set -euo pipefail
