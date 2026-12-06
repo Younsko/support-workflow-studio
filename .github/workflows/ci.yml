@@ -152,8 +152,11 @@ jobs:
           PY
       - name: Build and smoke-test the local container
         run: |
+          secrets_dir="$GITHUB_WORKSPACE/secrets"
+          mkdir -p "$secrets_dir"
           cleanup() {
             docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+            rmdir "$secrets_dir" 2>/dev/null || true
           }
           trap cleanup EXIT
           docker compose config --quiet
