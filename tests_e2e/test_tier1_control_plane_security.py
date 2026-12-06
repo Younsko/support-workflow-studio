@@ -528,9 +528,7 @@ def test_t1_f12_m3_control_plane_opaque_relay_zero_plaintext(
         runner_headers = {"Authorization": f"Bearer {session_tok}"}
 
         with runner.client() as r_client:
-            r_client.cookies.set(
-                "__Host-sws-runner-session", session_tok, secure=True
-            )
+            r_client.cookies.set("__Host-sws-runner-session", session_tok)
             sess = r_client.get("/api/auth/session", headers=runner_headers)
             assert sess.status_code == 200, sess.text
             member_id = sess.json()["member_id"]

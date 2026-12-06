@@ -1439,9 +1439,7 @@ def test_t2_f12_m3_control_plane_relay_rejects_non_member_and_leaks_zero_canary(
         runner_headers = {"Authorization": f"Bearer {session_tok}"}
 
         with runner.client() as r_client:
-            r_client.cookies.set(
-                "__Host-sws-runner-session", session_tok, secure=True
-            )
+            r_client.cookies.set("__Host-sws-runner-session", session_tok)
             member_id = r_client.get("/api/auth/session", headers=runner_headers).json()[
                 "member_id"
             ]
