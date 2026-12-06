@@ -26,7 +26,7 @@ function bindingValues(binding) {
   if (keys.length !== expectedKeys.length || keys.some((key, index) => key !== expectedKeys[index])) {
     throw new Error('The review envelope binding is invalid.')
   }
-  if (!Number.isInteger(binding.approval_version) || binding.approval_version < 1) {
+  if (!Number.isInteger(binding.approval_version) || binding.approval_version < 0) {
     throw new Error('The review envelope approval version is invalid.')
   }
   for (const key of ['workspace_id', 'runner_id', 'member_id', 'device_id', 'run_id', 'request_id', 'source_snapshot_hash', 'expires_at']) {

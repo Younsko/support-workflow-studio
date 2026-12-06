@@ -9,6 +9,7 @@ from typing import Protocol
 
 import httpx
 
+from .http_ssl import ssl_verify_context
 from .runner_heartbeat import RunnerHeartbeatConfig, RunnerHeartbeatConfigurationError
 from .store import RunAuditEvent
 
@@ -136,6 +137,7 @@ async def dispatch_once(
             timeout=httpx.Timeout(8.0, connect=3.0),
             follow_redirects=False,
             trust_env=False,
+            verify=ssl_verify_context(),
             transport=transport,
         ) as client:
             response = await client.post(

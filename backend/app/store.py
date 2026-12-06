@@ -26,6 +26,7 @@ from .schemas import (
     WorkflowRunPage,
     _trusted_utc_timestamp,
 )
+from .secret_sources import SecretSourceError, read_secret_from_env
 
 RunEventType = Literal[
     "workflow.started",
@@ -66,7 +67,10 @@ def _retention_terminal_at(
 
 
 def _runner_audit_hash_key() -> bytes | None:
-    raw_key = os.getenv("SUPPORT_RUNNER_AUDIT_HASH_KEY", "")
+    try:
+        raw_key = read_secret_from_env("SUPPORT_RUNNER_AUDIT_HASH_KEY")
+    except SecretSourceError as exc:
+        raise ValueError("SUPPORT_RUNNER_AUDIT_HASH_KEY source is invalid.") from exc
     if not raw_key:
         return None
     key = raw_key.encode("utf-8")
@@ -88,6 +92,21 @@ def runner_case_reference(key: bytes, workspace_id: str, case_id: str) -> str:
         hashlib.sha256,
     ).hexdigest()
     return f"case:v1:{digest}"
+
+
+def runner_run_reference(key: bytes, workspace_id: str, run_id: str) -> str:
+    """Create a stable, workspace-scoped reference for run purge tombstones."""
+    if len(key) < 32:
+        raise ValueError("Runner audit hash key must contain at least 32 bytes.")
+    digest = hmac.new(
+        key,
+        b"support-workflow-runner-run:v1:"
+        + workspace_id.encode("ascii")
+        + b":"
+        + run_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"run:v1:{digest}"
 
 
 def _content_purge_key_check(key: bytes, workspace_id: str) -> str:
@@ -181,6 +200,125 @@ def _ensure_case_not_purged(
         )
 
 
+def _insert_run_purge_tombstone(
+    connection: Any,
+    *,
+    workspace_id: str,
+    run_id: str,
+    key: bytes,
+    policy_version: int,
+    purged_at: datetime,
+    placeholder: str,
+) -> str:
+    """Persist a workspace-keyed, content-free run tombstone in the active transaction."""
+    if policy_version < 1:
+        raise ValueError("A content-purge tombstone requires a positive policy version.")
+    if purged_at.tzinfo is None or purged_at.utcoffset() is None:
+        raise ValueError("A content-purge timestamp must include a timezone.")
+    run_ref = runner_run_reference(key, workspace_id, run_id)
+    key_check = _content_purge_key_check(key, workspace_id)
+    for table in ("content_purge_tombstones", "content_purge_run_tombstones"):
+        existing = connection.execute(
+            f"SELECT key_check FROM {table} WHERE workspace_id={placeholder} LIMIT 1",
+            (workspace_id,),
+        ).fetchone()
+        if existing is not None and not hmac.compare_digest(
+            str(existing["key_check"]), key_check
+        ):
+            raise ContentPurgeRestoreBlocked(
+                "The runner's audit key changed after content purge; a new tombstone cannot be recorded."
+            )
+    connection.execute(
+        "INSERT INTO content_purge_run_tombstones "
+        "(workspace_id,run_ref,key_check,policy_version,purged_at) "
+        f"VALUES ({placeholder},{placeholder},{placeholder},{placeholder},{placeholder}) "
+        "ON CONFLICT DO NOTHING",
+        (
+            workspace_id,
+            run_ref,
+            key_check,
+            policy_version,
+            purged_at.astimezone(UTC)
+            if placeholder == "%s"
+            else purged_at.astimezone(UTC).isoformat(),
+        ),
+    )
+    return run_ref
+
+
+def _ensure_run_not_purged(
+    connection: Any, workspace_id: str, run_id: str, placeholder: str
+) -> None:
+    """Fail closed when a write would restore or mutate a purged run."""
+    query = (
+        "SELECT key_check FROM content_purge_run_tombstones "
+        f"WHERE workspace_id={placeholder} LIMIT 1"
+    )
+    key_row = connection.execute(query, (workspace_id,)).fetchone()
+    if key_row is None:
+        return
+    key = _runner_audit_hash_key()
+    if key is None:
+        raise ContentPurgeRestoreBlocked(
+            "The runner's stable audit key is required to preserve content-purge tombstones."
+        )
+    saved_check = str(key_row["key_check"])
+    if not hmac.compare_digest(saved_check, _content_purge_key_check(key, workspace_id)):
+        raise ContentPurgeRestoreBlocked(
+            "The runner's audit key changed after content purge; run restoration is blocked."
+        )
+    run_ref = runner_run_reference(key, workspace_id, run_id)
+    tombstone_query = (
+        "SELECT 1 FROM content_purge_run_tombstones "
+        f"WHERE workspace_id={placeholder} AND run_ref={placeholder}"
+    )
+    if connection.execute(tombstone_query, (workspace_id, run_ref)).fetchone() is not None:
+        raise ContentPurgeRestoreBlocked(
+            "This run's local content was purged and cannot be restored."
+        )
+
+
+def _purged_case_ids_in_tx(
+    connection: Any, workspace_id: str, case_ids: list[str], placeholder: str
+) -> set[str]:
+    """Return any IDs from ``case_ids`` covered by a content-purge tombstone."""
+    unique_ids = list(dict.fromkeys(case_id for case_id in case_ids if case_id))
+    if not unique_ids:
+        return set()
+    key_row = connection.execute(
+        f"SELECT key_check FROM content_purge_tombstones WHERE workspace_id={placeholder} LIMIT 1",
+        (workspace_id,),
+    ).fetchone()
+    if key_row is None:
+        return set()
+    key = _runner_audit_hash_key()
+    if key is None:
+        raise ContentPurgeRestoreBlocked(
+            "The runner's stable audit key is required to preserve content-purge tombstones."
+        )
+    saved_check = str(key_row["key_check"])
+    if not hmac.compare_digest(saved_check, _content_purge_key_check(key, workspace_id)):
+        raise ContentPurgeRestoreBlocked(
+            "The runner's audit key changed after content purge; case restoration is blocked."
+        )
+    ref_to_case_id = {
+        runner_case_reference(key, workspace_id, case_id): case_id
+        for case_id in unique_ids
+    }
+    if placeholder == "%s":
+        rows = connection.execute(
+            "SELECT case_ref FROM content_purge_tombstones WHERE workspace_id=%s AND case_ref=ANY(%s)",
+            (workspace_id, list(ref_to_case_id)),
+        ).fetchall()
+    else:
+        placeholders = ",".join("?" for _ in ref_to_case_id)
+        rows = connection.execute(
+            f"SELECT case_ref FROM content_purge_tombstones WHERE workspace_id=? AND case_ref IN ({placeholders})",
+            (workspace_id, *ref_to_case_id),
+        ).fetchall()
+    return {ref_to_case_id[str(row["case_ref"])] for row in rows if str(row["case_ref"]) in ref_to_case_id}
+
+
 @dataclass(frozen=True, slots=True)
 class RetentionClassification:
     preview: dict[str, object]
@@ -196,6 +334,7 @@ def _retention_preview_from_metadata(
     active_case_ids: set[str],
     audited_case_ids: set[str],
     pseudonymous_audit_refs_without_key: bool = False,
+    claim_protected_case_ids: set[str] | None = None,
     retention_days: int,
     now: datetime,
 ) -> RetentionClassification:
@@ -211,6 +350,7 @@ def _retention_preview_from_metadata(
     case_runs: dict[str, list[str]] = {}
     eligible_run_ids: set[str] = set()
     eligible_case_ids: set[str] = set()
+    protected_cases = claim_protected_case_ids or set()
 
     def bump(counts: dict[str, int], reasons: dict[str, int], kind: str, reason: str) -> None:
         counts[kind] += 1
@@ -227,7 +367,11 @@ def _retention_preview_from_metadata(
         if case_id:
             case_runs.setdefault(case_id, []).append(run_id)
 
-        if not run_id or status not in {"awaiting_human", "approved", "edited", "rejected", "failed"}:
+        if not run_id:
+            kind, reason = "unclassifiable", "run_state_missing_or_invalid"
+        elif status in {"received", "running", "in_progress", "pending"}:
+            kind, reason = "protected", "active_or_recoverable_run_state"
+        elif status not in {"awaiting_human", "approved", "edited", "rejected", "failed"}:
             kind, reason = "unclassifiable", "run_state_missing_or_invalid"
         elif outcome == "unknown":
             kind, reason = "protected", "publication_outcome_unknown"
@@ -240,6 +384,10 @@ def _retention_preview_from_metadata(
                 kind, reason = "protected", "retention_window_not_elapsed"
             elif run_id in protected_run_ids:
                 kind, reason = "protected", "active_or_recoverable_run_state"
+            elif case_id in active_case_ids:
+                kind, reason = "protected", "auto_triage_active_or_retryable"
+            elif pseudonymous_audit_refs_without_key:
+                kind, reason = "protected", "audit_reference_key_unavailable"
             else:
                 kind, reason = "eligible", "confirmed_publication_older_than_cutoff"
         elif status in {"rejected", "failed"} and outcome == "not_started":
@@ -249,9 +397,15 @@ def _retention_preview_from_metadata(
                 kind, reason = "protected", "retention_window_not_elapsed"
             elif run_id in protected_run_ids:
                 kind, reason = "protected", "active_or_recoverable_run_state"
+            elif case_id in active_case_ids:
+                kind, reason = "protected", "auto_triage_active_or_retryable"
+            elif pseudonymous_audit_refs_without_key:
+                kind, reason = "protected", "audit_reference_key_unavailable"
             else:
                 kind, reason = "eligible", "terminal_run_older_than_cutoff"
-        elif outcome not in {"not_started", "published", None}:
+        elif (outcome == "published" and not is_published) or (
+            outcome not in {"not_started", "published", None}
+        ):
             kind, reason = "unclassifiable", "publication_state_invalid"
         else:
             kind, reason = "protected", "human_decision_or_publication_pending"
@@ -283,6 +437,8 @@ def _retention_preview_from_metadata(
             kind, reason = "protected", "retention_window_not_elapsed"
         elif case_id in active_case_ids:
             kind, reason = "protected", "auto_triage_active_or_retryable"
+        elif case_id in protected_cases:
+            kind, reason = "protected", "active_or_recoverable_run_state"
         elif pseudonymous_audit_refs_without_key:
             kind, reason = "protected", "audit_reference_key_unavailable"
         elif case_id in audited_case_ids:
@@ -684,8 +840,21 @@ class WorkflowStateStore(Protocol):
     def save_content_retention_policy(
         self, *, retention_days: int | None, expected_version: int,
         updated_at: datetime, updated_by: str | None,
+        enabled: bool = False,
+        enforcement: Literal["preview_only", "enforce"] = "preview_only",
     ) -> dict[str, object]: ...
     def load_content_retention_policy_events(self, limit: int = 50) -> list[dict[str, object]]: ...
+    def purge_expired_content(
+        self,
+        *,
+        now: datetime,
+        expected_policy_version: int | None = None,
+        actor_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, object]: ...
+    def load_content_purge_events(self, limit: int = 50) -> list[dict[str, object]]: ...
+    def is_case_purged(self, case_id: str) -> bool: ...
+    def purged_case_ids(self, case_ids: list[str]) -> set[str]: ...
     def claim_auto_triage(
         self, *, case_id: str, lease_owner: str, now: datetime,
         max_attempts: int = 3, lease_seconds: int = 900,
@@ -988,7 +1157,7 @@ class LocalStore:
         tables = (
             "cases", "runner_identity", "runs", "published_run_claims", "auto_triage_claims", "monitor_cycle_claims",
             "model_review_claims", "workflow_execution_steps", "workflow_node_events", "private_run_checkpoints",
-            "run_events", "run_event_outbox", "monitor_state", "ticket_reply_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage", "content_retention_policies", "content_retention_policy_events", "content_purge_tombstones", "configuration_audit_events",
+            "run_events", "run_event_outbox", "monitor_state", "ticket_reply_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage", "content_retention_policies", "content_retention_policy_events", "content_purge_tombstones", "content_purge_run_tombstones", "content_purge_events", "configuration_audit_events",
             "review_devices", "review_device_bootstrap_tokens", "review_envelope_requests",
         )
         legacy: set[str] = set()
@@ -1078,9 +1247,12 @@ class LocalStore:
             "CREATE TABLE IF NOT EXISTS setup_validation_checks (workspace_id TEXT NOT NULL, check_type TEXT NOT NULL CHECK(check_type IN ('jira','confluence','model','servicenow')), fingerprint TEXT NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY(workspace_id,check_type))",
             "CREATE TABLE IF NOT EXISTS setup_model_validation_drafts (workspace_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, checked_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS workspace_model_usage (workspace_id TEXT NOT NULL, usage_day TEXT NOT NULL, calls_reserved INTEGER NOT NULL CHECK(calls_reserved>=0), PRIMARY KEY(workspace_id,usage_day))",
-            "CREATE TABLE IF NOT EXISTS content_retention_policies (workspace_id TEXT PRIMARY KEY, retention_days INTEGER CHECK(retention_days IS NULL OR retention_days BETWEEN 1 AND 3650), version INTEGER NOT NULL CHECK(version>=1), updated_at TEXT NOT NULL, updated_by TEXT)",
-            "CREATE TABLE IF NOT EXISTS content_retention_policy_events (workspace_id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>=1), retention_days INTEGER CHECK(retention_days IS NULL OR retention_days BETWEEN 1 AND 3650), occurred_at TEXT NOT NULL, actor_id TEXT, PRIMARY KEY(workspace_id,version))",
+            "CREATE TABLE IF NOT EXISTS content_retention_policies (workspace_id TEXT PRIMARY KEY, retention_days INTEGER CHECK(retention_days IS NULL OR retention_days BETWEEN 1 AND 3650), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)), enforcement TEXT NOT NULL DEFAULT 'preview_only' CHECK(enforcement IN ('preview_only','enforce')), version INTEGER NOT NULL CHECK(version>=1), updated_at TEXT NOT NULL, updated_by TEXT)",
+            "CREATE TABLE IF NOT EXISTS content_retention_policy_events (workspace_id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>=1), retention_days INTEGER CHECK(retention_days IS NULL OR retention_days BETWEEN 1 AND 3650), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)), enforcement TEXT NOT NULL DEFAULT 'preview_only' CHECK(enforcement IN ('preview_only','enforce')), occurred_at TEXT NOT NULL, actor_id TEXT, PRIMARY KEY(workspace_id,version))",
             "CREATE TABLE IF NOT EXISTS content_purge_tombstones (workspace_id TEXT NOT NULL, case_ref TEXT NOT NULL, key_check TEXT NOT NULL, policy_version INTEGER NOT NULL CHECK(policy_version>=1), purged_at TEXT NOT NULL, PRIMARY KEY(workspace_id,case_ref))",
+            "CREATE TABLE IF NOT EXISTS content_purge_run_tombstones (workspace_id TEXT NOT NULL, run_ref TEXT NOT NULL, key_check TEXT NOT NULL, policy_version INTEGER NOT NULL CHECK(policy_version>=1), purged_at TEXT NOT NULL, PRIMARY KEY(workspace_id,run_ref))",
+            "CREATE TABLE IF NOT EXISTS content_purge_events (workspace_id TEXT NOT NULL, purge_id TEXT NOT NULL, policy_version INTEGER NOT NULL CHECK(policy_version>=1), retention_days INTEGER NOT NULL CHECK(retention_days BETWEEN 1 AND 3650), purged_at TEXT NOT NULL, actor_id TEXT, deleted_cases INTEGER NOT NULL CHECK(deleted_cases>=0), deleted_runs INTEGER NOT NULL CHECK(deleted_runs>=0), deleted_checkpoints INTEGER NOT NULL CHECK(deleted_checkpoints>=0), deleted_claims INTEGER NOT NULL CHECK(deleted_claims>=0), tombstones_written INTEGER NOT NULL CHECK(tombstones_written>=0), PRIMARY KEY(workspace_id,purge_id))",
+            "CREATE INDEX IF NOT EXISTS content_purge_events_by_workspace_time ON content_purge_events(workspace_id,purged_at DESC,purge_id DESC)",
             "CREATE TABLE IF NOT EXISTS configuration_audit_events (workspace_id TEXT NOT NULL, event_id TEXT NOT NULL, occurred_at TEXT NOT NULL, changed_scopes TEXT NOT NULL, actor_id TEXT, actor_role TEXT, PRIMARY KEY(workspace_id,event_id))",
             "CREATE INDEX IF NOT EXISTS configuration_audit_by_workspace_time ON configuration_audit_events(workspace_id,occurred_at,event_id)",
             """CREATE TABLE IF NOT EXISTS review_devices (
@@ -1172,6 +1344,16 @@ class LocalStore:
             connection.execute(
                 "ALTER TABLE run_events ADD COLUMN case_ref_version INTEGER NOT NULL DEFAULT 0 CHECK(case_ref_version IN (0,1))"
             )
+        for policy_table in ("content_retention_policies", "content_retention_policy_events"):
+            policy_columns = cls._table_columns(connection, policy_table)
+            if "enabled" not in policy_columns:
+                connection.execute(
+                    f"ALTER TABLE {policy_table} ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1))"
+                )
+            if "enforcement" not in policy_columns:
+                connection.execute(
+                    f"ALTER TABLE {policy_table} ADD COLUMN enforcement TEXT NOT NULL DEFAULT 'preview_only' CHECK(enforcement IN ('preview_only','enforce'))"
+                )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS run_events_case_reference_migration ON run_events(case_ref_version,workspace_id,case_id)"
         )
@@ -1374,6 +1556,7 @@ class LocalStore:
                         "cases", "runs", "published_run_claims", "model_review_claims",
                         "workflow_execution_steps", "workflow_node_events", "private_run_checkpoints", "run_events",
                         "run_event_outbox", "monitor_state", "ticket_reply_claims", "auto_triage_claims", "monitor_cycle_claims", "setup_validation_checks", "setup_model_validation_drafts", "workspace_model_usage", "configuration_audit_events",
+                        "content_retention_policies", "content_retention_policy_events", "content_purge_tombstones", "content_purge_run_tombstones", "content_purge_events",
                         "review_devices", "review_device_bootstrap_tokens", "review_envelope_requests",
                     ):
                         connection.execute(
@@ -1771,6 +1954,7 @@ class LocalStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             row = connection.execute(
                 "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run_id),
@@ -1779,6 +1963,7 @@ class LocalStore:
                 connection.rollback()
                 return False
             run = WorkflowResult.model_validate_json(row[0])
+            _ensure_case_not_purged(connection, self.workspace_id, run.case_id, "?")
             claim = connection.execute(
                 "SELECT lease_owner FROM model_review_claims WHERE workspace_id=? AND run_id=?",
                 (self.workspace_id, run_id),
@@ -1818,6 +2003,7 @@ class LocalStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             run_row = connection.execute(
                 "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run_id),
@@ -1826,6 +2012,7 @@ class LocalStore:
                 connection.rollback()
                 return "none", None
             run = WorkflowResult.model_validate_json(run_row[0])
+            _ensure_case_not_purged(connection, self.workspace_id, run.case_id, "?")
             claim = connection.execute(
                 "SELECT lease_owner, approval_version, reserved_calls, lease_until FROM model_review_claims WHERE workspace_id=? AND run_id=?",
                 (self.workspace_id, run_id),
@@ -2080,6 +2267,8 @@ class LocalStore:
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                _ensure_case_not_purged(connection, self.workspace_id, case_id, "?")
+                _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
                 existing = connection.execute(
                     "SELECT case_id, request_fingerprint, state, comment_id FROM ticket_reply_claims WHERE workspace_id=? AND run_id=?",
                     (self.workspace_id, run_id),
@@ -2240,6 +2429,19 @@ class LocalStore:
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
+                resolved_case_id = run.case_id if run is not None else None
+                if resolved_case_id is None:
+                    claim_case = connection.execute(
+                        "SELECT case_id FROM ticket_reply_claims WHERE workspace_id=? AND run_id=?",
+                        (self.workspace_id, run_id),
+                    ).fetchone()
+                    if claim_case is not None:
+                        resolved_case_id = str(claim_case["case_id"])
+                if resolved_case_id is not None:
+                    _ensure_case_not_purged(
+                        connection, self.workspace_id, resolved_case_id, "?"
+                    )
                 cursor = connection.execute(
                     """UPDATE ticket_reply_claims SET state='published', comment_id=?
                        WHERE workspace_id=? AND run_id=? AND request_fingerprint=? AND state='attempting'""",
@@ -2335,6 +2537,8 @@ class LocalStore:
         if status not in {"complete", "review", "warning", "pending", "failed"}:
             raise ValueError("Execution step status is unsupported.")
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             connection.execute(
                 "INSERT INTO workflow_execution_steps(workspace_id, run_id, attempt, ordinal, stage_id, status, elapsed_ms, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (self.workspace_id, run_id, attempt, ordinal, stage_id, status, elapsed_ms,
@@ -2396,10 +2600,14 @@ class LocalStore:
                     (self.workspace_id, idempotency_key, run_id, lease_owner, attempt, now_value),
                 ).fetchone()
                 if claim is None:
+                    _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
                     connection.rollback()
                     return False
                 _ensure_case_not_purged(
                     connection, self.workspace_id, str(claim["case_id"]), "?"
+                )
+                _ensure_run_not_purged(
+                    connection, self.workspace_id, run_id, "?"
                 )
                 cursor = connection.execute(
                     """UPDATE published_run_claims
@@ -2606,6 +2814,8 @@ class LocalStore:
             recorded_at=recorded_at,
         )
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             connection.execute(
                 """INSERT INTO workflow_node_events(
                        workspace_id,run_id,attempt,sequence,node_id,node_type,status,
@@ -2657,6 +2867,19 @@ class LocalStore:
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
+                claim = connection.execute(
+                    "SELECT case_id FROM published_run_claims "
+                    "WHERE workspace_id=? AND idempotency_key=? AND run_id=? "
+                    "AND lease_owner=? AND attempt=? AND state='running' AND lease_until>?",
+                    (self.workspace_id, idempotency_key, run_id, lease_owner, attempt, now_text),
+                ).fetchone()
+                if claim is None:
+                    connection.rollback()
+                    return False
+                _ensure_case_not_purged(
+                    connection, self.workspace_id, str(claim["case_id"]), "?"
+                )
                 cursor = connection.execute(
                     """UPDATE published_run_claims SET lease_until=?,updated_at=?
                        WHERE workspace_id=? AND idempotency_key=? AND run_id=? AND lease_owner=?
@@ -2720,11 +2943,25 @@ class LocalStore:
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                target_run_id = str(events[0]["run_id"])
+                _ensure_run_not_purged(connection, self.workspace_id, target_run_id, "?")
+                claim = connection.execute(
+                    "SELECT case_id FROM published_run_claims "
+                    "WHERE workspace_id=? AND idempotency_key=? AND run_id=? "
+                    "AND lease_owner=? AND attempt=? AND state='running' AND lease_until>?",
+                    (self.workspace_id, idempotency_key, target_run_id, lease_owner, events[0]["attempt"], now_text),
+                ).fetchone()
+                if claim is None:
+                    connection.rollback()
+                    return False
+                _ensure_case_not_purged(
+                    connection, self.workspace_id, str(claim["case_id"]), "?"
+                )
                 cursor = connection.execute(
                     """UPDATE published_run_claims SET lease_until=?,updated_at=?
                        WHERE workspace_id=? AND idempotency_key=? AND run_id=? AND lease_owner=?
                          AND attempt=? AND state='running' AND lease_until>?""",
-                    (lease_until, now_text, self.workspace_id, idempotency_key, events[0]["run_id"],
+                    (lease_until, now_text, self.workspace_id, idempotency_key, target_run_id,
                      lease_owner, events[0]["attempt"], now_text),
                 )
                 if cursor.rowcount != 1 or any(
@@ -2851,18 +3088,19 @@ class LocalStore:
     @staticmethod
     def _retention_policy_view(row: sqlite3.Row | None) -> dict[str, object]:
         return {
-            "enabled": False,
+            "enabled": bool(row["enabled"]) if row is not None else False,
             "retention_days": int(row["retention_days"]) if row is not None and row["retention_days"] is not None else None,
             "version": int(row["version"]) if row is not None else 0,
             "updated_at": str(row["updated_at"]) if row is not None else None,
             "updated_by": str(row["updated_by"]) if row is not None and row["updated_by"] else None,
-            "enforcement": "preview_only",
+            "enforcement": str(row["enforcement"]) if row is not None and row["enforcement"] else "preview_only",
         }
 
     def load_content_retention_policy(self) -> dict[str, object]:
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT retention_days,version,updated_at,updated_by FROM content_retention_policies WHERE workspace_id=?",
+                "SELECT retention_days,enabled,enforcement,version,updated_at,updated_by "
+                "FROM content_retention_policies WHERE workspace_id=?",
                 (self.workspace_id,),
             ).fetchone()
         return self._retention_policy_view(row)
@@ -2870,11 +3108,19 @@ class LocalStore:
     def save_content_retention_policy(
         self, *, retention_days: int | None, expected_version: int,
         updated_at: datetime, updated_by: str | None,
+        enabled: bool = False,
+        enforcement: Literal["preview_only", "enforce"] = "preview_only",
     ) -> dict[str, object]:
+        if type(enabled) is not bool:
+            raise ValueError("Retention policy enabled flag must be a boolean.")
+        if enforcement not in {"preview_only", "enforce"}:
+            raise ValueError("Retention policy enforcement must be 'preview_only' or 'enforce'.")
         if retention_days is not None and (
             isinstance(retention_days, bool) or not 1 <= retention_days <= 3650
         ):
             raise ValueError("Content retention must be from 1 to 3650 days or unset.")
+        if (enabled or enforcement == "enforce") and retention_days is None:
+            raise ValueError("Retention days must be configured (1..3650) before enabling or enforcing purge.")
         if isinstance(expected_version, bool) or expected_version < 0:
             raise ValueError("Retention policy version is invalid.")
         if updated_at.tzinfo is None or updated_at.utcoffset() is None:
@@ -2891,17 +3137,18 @@ class LocalStore:
             if current_version != expected_version:
                 raise RetentionPolicyVersionConflict("Retention policy changed; reload before saving.")
             next_version = current_version + 1
+            occurred_text = updated_at.astimezone(UTC).isoformat()
             connection.execute(
-                "INSERT INTO content_retention_policies(workspace_id,retention_days,version,updated_at,updated_by) VALUES (?,?,?,?,?) "
-                "ON CONFLICT(workspace_id) DO UPDATE SET retention_days=excluded.retention_days,version=excluded.version,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
-                (self.workspace_id, retention_days, next_version, updated_at.astimezone(UTC).isoformat(), updated_by),
+                "INSERT INTO content_retention_policies(workspace_id,retention_days,enabled,enforcement,version,updated_at,updated_by) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(workspace_id) DO UPDATE SET retention_days=excluded.retention_days,enabled=excluded.enabled,enforcement=excluded.enforcement,version=excluded.version,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+                (self.workspace_id, retention_days, int(enabled), enforcement, next_version, occurred_text, updated_by),
             )
             connection.execute(
-                "INSERT INTO content_retention_policy_events(workspace_id,version,retention_days,occurred_at,actor_id) VALUES (?,?,?,?,?)",
-                (self.workspace_id, next_version, retention_days, updated_at.astimezone(UTC).isoformat(), updated_by),
+                "INSERT INTO content_retention_policy_events(workspace_id,version,retention_days,enabled,enforcement,occurred_at,actor_id) VALUES (?,?,?,?,?,?,?)",
+                (self.workspace_id, next_version, retention_days, int(enabled), enforcement, occurred_text, updated_by),
             )
             saved = connection.execute(
-                "SELECT retention_days,version,updated_at,updated_by FROM content_retention_policies WHERE workspace_id=?",
+                "SELECT retention_days,enabled,enforcement,version,updated_at,updated_by FROM content_retention_policies WHERE workspace_id=?",
                 (self.workspace_id,),
             ).fetchone()
             connection.commit()
@@ -2912,13 +3159,16 @@ class LocalStore:
             raise ValueError("Retention audit limit must be from 1 to 100.")
         with closing(self._connect()) as connection:
             rows = connection.execute(
-                "SELECT version,retention_days,occurred_at,actor_id FROM content_retention_policy_events WHERE workspace_id=? ORDER BY version DESC LIMIT ?",
+                "SELECT version,retention_days,enabled,enforcement,occurred_at,actor_id "
+                "FROM content_retention_policy_events WHERE workspace_id=? ORDER BY version DESC LIMIT ?",
                 (self.workspace_id, limit),
             ).fetchall()
         return [
             {
                 "version": int(row["version"]),
                 "retention_days": int(row["retention_days"]) if row["retention_days"] is not None else None,
+                "enabled": bool(row["enabled"]),
+                "enforcement": str(row["enforcement"]),
                 "occurred_at": str(row["occurred_at"]),
                 "actor_id": str(row["actor_id"]) if row["actor_id"] else None,
             }
@@ -2965,6 +3215,135 @@ class LocalStore:
             "runs": coverage(run_row, ("started_at", "terminal_at")),
         }
 
+    def _classify_content_retention(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        retention_days: int,
+        now: datetime,
+    ) -> tuple[RetentionClassification, dict[str, str]]:
+        now_text = now.astimezone(UTC).isoformat()
+        cases = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT id, json_extract(payload,'$.status') AS status, closed_at FROM cases WHERE workspace_id=?",
+                (self.workspace_id,),
+            ).fetchall()
+        ]
+        runs = [
+            dict(row)
+            for row in connection.execute(
+                """SELECT id, json_extract(payload,'$.case_id') AS case_id,
+                          json_extract(payload,'$.status') AS status,
+                          json_extract(payload,'$.ticket_comment_outcome') AS ticket_comment_outcome,
+                          json_extract(payload,'$.ticket_comment_published') AS ticket_comment_published,
+                          terminal_at
+                   FROM runs WHERE workspace_id=?""",
+                (self.workspace_id,),
+            ).fetchall()
+        ]
+        run_case_map = {
+            str(row["id"]): str(row["case_id"])
+            for row in runs
+            if row.get("id") and row.get("case_id")
+        }
+        protected_run_ids: set[str] = set()
+        claim_protected_case_ids: set[str] = set()
+        for row in connection.execute(
+            "SELECT run_id, case_id FROM published_run_claims WHERE workspace_id=? AND state<>'completed'",
+            (self.workspace_id,),
+        ).fetchall():
+            protected_run_ids.add(str(row["run_id"]))
+            claim_protected_case_ids.add(str(row["case_id"]))
+        for row in connection.execute(
+            "SELECT run_id, case_id FROM ticket_reply_claims WHERE workspace_id=? AND state='attempting'",
+            (self.workspace_id,),
+        ).fetchall():
+            protected_run_ids.add(str(row["run_id"]))
+            claim_protected_case_ids.add(str(row["case_id"]))
+        for query, params in (
+            ("SELECT run_id FROM model_review_claims WHERE workspace_id=?", (self.workspace_id,)),
+            ("SELECT run_id FROM private_run_checkpoints WHERE workspace_id=? AND expires_at>?", (self.workspace_id, now_text)),
+            ("SELECT run_id FROM review_envelope_requests WHERE workspace_id=? AND expires_at>?", (self.workspace_id, now_text)),
+        ):
+            protected_run_ids.update(
+                str(row[0]) for row in connection.execute(query, params).fetchall()
+            )
+        active_case_ids = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT case_id FROM auto_triage_claims WHERE workspace_id=? AND state IN ('running','pending')",
+                (self.workspace_id,),
+            ).fetchall()
+        }
+        audited_case_ids = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT DISTINCT case_id FROM run_events WHERE workspace_id=?",
+                (self.workspace_id,),
+            ).fetchall()
+        }
+        pseudonymous_refs = {
+            reference
+            for reference in audited_case_ids
+            if reference.startswith("case:v1:")
+        }
+        tombstone_rows = connection.execute(
+            "SELECT case_ref, key_check FROM content_purge_tombstones WHERE workspace_id=?",
+            (self.workspace_id,),
+        ).fetchall()
+        run_tombstone_rows = connection.execute(
+            "SELECT key_check FROM content_purge_run_tombstones WHERE workspace_id=?",
+            (self.workspace_id,),
+        ).fetchall()
+        audit_hash_key = _runner_audit_hash_key()
+        expected_key_check = (
+            _content_purge_key_check(audit_hash_key, self.workspace_id)
+            if audit_hash_key is not None
+            else None
+        )
+        tombstone_key_mismatch = bool(tombstone_rows or run_tombstone_rows) and (
+            expected_key_check is None
+            or any(
+                not hmac.compare_digest(str(row["key_check"]), expected_key_check)
+                for row in (*tombstone_rows, *run_tombstone_rows)
+            )
+        )
+        expected_refs = (
+            {
+                runner_case_reference(audit_hash_key, self.workspace_id, str(case["id"]))
+                for case in cases
+                if case.get("id")
+            }
+            | {
+                runner_case_reference(audit_hash_key, self.workspace_id, str(row["case_id"]))
+                for row in runs
+                if row.get("case_id")
+            }
+            | {str(row["case_ref"]) for row in tombstone_rows}
+            if audit_hash_key is not None
+            else set()
+        )
+        audit_key_unavailable = tombstone_key_mismatch or bool(
+            pseudonymous_refs
+            and (
+                audit_hash_key is None
+                or not pseudonymous_refs.issubset(expected_refs)
+            )
+        )
+        classification = _retention_preview_from_metadata(
+            cases=cases,
+            runs=runs,
+            protected_run_ids=protected_run_ids,
+            active_case_ids=active_case_ids,
+            audited_case_ids=audited_case_ids,
+            pseudonymous_audit_refs_without_key=audit_key_unavailable,
+            claim_protected_case_ids=claim_protected_case_ids,
+            retention_days=retention_days,
+            now=now,
+        )
+        return classification, run_case_map
+
     def preview_content_retention(
         self, retention_days: int, now: datetime
     ) -> dict[str, object]:
@@ -2973,80 +3352,303 @@ class LocalStore:
             raise ValueError("Content retention must be from 1 to 3650 days.")
         with closing(self._connect()) as connection:
             connection.execute("BEGIN")
-            cases = [
-                dict(row)
-                for row in connection.execute(
-                    "SELECT id, json_extract(payload,'$.status') AS status, closed_at FROM cases WHERE workspace_id=?",
-                    (self.workspace_id,),
-                ).fetchall()
-            ]
-            runs = [
-                dict(row)
-                for row in connection.execute(
-                    """SELECT id, json_extract(payload,'$.case_id') AS case_id,
-                              json_extract(payload,'$.status') AS status,
-                              json_extract(payload,'$.ticket_comment_outcome') AS ticket_comment_outcome,
-                              json_extract(payload,'$.ticket_comment_published') AS ticket_comment_published,
-                              terminal_at
-                       FROM runs WHERE workspace_id=?""",
-                    (self.workspace_id,),
-                ).fetchall()
-            ]
-            protected_run_ids: set[str] = set()
-            for query in (
-                "SELECT run_id FROM published_run_claims WHERE workspace_id=? AND state<>'completed'",
-                "SELECT run_id FROM model_review_claims WHERE workspace_id=?",
-                "SELECT run_id FROM private_run_checkpoints WHERE workspace_id=?",
-                "SELECT run_id FROM ticket_reply_claims WHERE workspace_id=? AND state='attempting'",
-            ):
-                protected_run_ids.update(
-                    str(row[0])
-                    for row in connection.execute(query, (self.workspace_id,)).fetchall()
-                )
-            active_case_ids = {
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT case_id FROM auto_triage_claims WHERE workspace_id=? AND state IN ('running','pending')",
-                    (self.workspace_id,),
-                ).fetchall()
-            }
-            audited_case_ids = {
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT DISTINCT case_id FROM run_events WHERE workspace_id=?",
-                    (self.workspace_id,),
-                ).fetchall()
-            }
-            pseudonymous_refs = {
-                reference
-                for reference in audited_case_ids
-                if reference.startswith("case:v1:")
-            }
-            audit_hash_key = _runner_audit_hash_key()
-            expected_refs = {
-                runner_case_reference(audit_hash_key, self.workspace_id, str(case["id"]))
-                for case in cases
-                if case.get("id")
-            } if audit_hash_key is not None else set()
-            audit_key_unavailable = bool(
-                pseudonymous_refs
-                and (
-                    audit_hash_key is None
-                    or not pseudonymous_refs.issubset(expected_refs)
-                )
+            classification, _ = self._classify_content_retention(
+                connection, retention_days=retention_days, now=now
             )
             connection.commit()
-        classification = _retention_preview_from_metadata(
-            cases=cases,
-            runs=runs,
-            protected_run_ids=protected_run_ids,
-            active_case_ids=active_case_ids,
-            audited_case_ids=audited_case_ids,
-            pseudonymous_audit_refs_without_key=audit_key_unavailable,
-            retention_days=retention_days,
-            now=now,
-        )
         return classification.preview
+
+    def purge_expired_content(
+        self,
+        *,
+        now: datetime,
+        expected_policy_version: int | None = None,
+        actor_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, object]:
+        """Transactionally purge eligible expired cases, runs, checkpoints, and claims."""
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("Purge time must include a timezone.")
+        if expected_policy_version is not None and (
+            isinstance(expected_policy_version, bool) or expected_policy_version < 0
+        ):
+            raise ValueError("Retention policy version is invalid.")
+        if actor_id is not None and not re.fullmatch(r"[a-f0-9]{64}", actor_id):
+            raise ValueError("Purge actor must be a pseudonymous identifier.")
+        current = now.astimezone(UTC)
+        current_iso = current.isoformat()
+
+        with closing(self._connect()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                policy_row = connection.execute(
+                    "SELECT retention_days,enabled,enforcement,version,updated_at,updated_by "
+                    "FROM content_retention_policies WHERE workspace_id=?",
+                    (self.workspace_id,),
+                ).fetchone()
+                policy = self._retention_policy_view(policy_row)
+                if (
+                    expected_policy_version is not None
+                    and int(policy["version"]) != expected_policy_version
+                ):
+                    raise RetentionPolicyVersionConflict(
+                        "Retention policy changed; reload before purging."
+                    )
+                retention_days = policy["retention_days"]
+                if retention_days is None:
+                    raise ValueError(
+                        "Configure retention_days (1..3650) before previewing or purging expired content."
+                    )
+                effective_dry_run = bool(
+                    dry_run
+                    or not policy["enabled"]
+                    or policy["enforcement"] != "enforce"
+                )
+                if effective_dry_run:
+                    classification, _ = self._classify_content_retention(
+                        connection, retention_days=int(retention_days), now=current
+                    )
+                    connection.commit()
+                    return {
+                        "executed": False,
+                        "dry_run": True,
+                        "policy_version": int(policy["version"]),
+                        "retention_days": int(retention_days),
+                        "enabled": bool(policy["enabled"]),
+                        "enforcement": str(policy["enforcement"]),
+                        "as_of": current_iso,
+                        "cutoff_at": classification.preview["cutoff_at"],
+                        "preview": classification.preview,
+                        "deleted_cases": 0,
+                        "deleted_runs": 0,
+                        "deleted_checkpoints": 0,
+                        "deleted_claims": 0,
+                        "tombstones_written": 0,
+                        "purged_case_ids": (),
+                        "purged_run_ids": (),
+                    }
+
+                audit_hash_key = _runner_audit_hash_key()
+                if audit_hash_key is None:
+                    raise ContentPurgeRestoreBlocked(
+                        "SUPPORT_RUNNER_AUDIT_HASH_KEY is required to record content-purge tombstones."
+                    )
+                expected_check = _content_purge_key_check(audit_hash_key, self.workspace_id)
+                for table in ("content_purge_tombstones", "content_purge_run_tombstones"):
+                    existing_key = connection.execute(
+                        f"SELECT key_check FROM {table} WHERE workspace_id=? LIMIT 1",
+                        (self.workspace_id,),
+                    ).fetchone()
+                    if existing_key is not None and not hmac.compare_digest(
+                        str(existing_key["key_check"]), expected_check
+                    ):
+                        raise ContentPurgeRestoreBlocked(
+                            "The runner's audit key changed after content purge; purge is blocked."
+                        )
+
+                expired_checkpoints = connection.execute(
+                    "DELETE FROM private_run_checkpoints WHERE workspace_id=? AND expires_at<=?",
+                    (self.workspace_id, current_iso),
+                ).rowcount
+                connection.execute(
+                    "DELETE FROM review_envelope_requests WHERE workspace_id=? AND expires_at<=?",
+                    (self.workspace_id, current_iso),
+                )
+
+                classification, _ = self._classify_content_retention(
+                    connection, retention_days=int(retention_days), now=current
+                )
+                case_ids_list = sorted(classification.eligible_case_ids)
+                run_ids_list = sorted(classification.eligible_run_ids)
+                policy_version = int(policy["version"])
+
+                tombstones_written = 0
+                for case_id in case_ids_list:
+                    _insert_case_purge_tombstone(
+                        connection,
+                        workspace_id=self.workspace_id,
+                        case_id=case_id,
+                        key=audit_hash_key,
+                        policy_version=policy_version,
+                        purged_at=current,
+                        placeholder="?",
+                    )
+                    tombstones_written += 1
+                for run_id in run_ids_list:
+                    _insert_run_purge_tombstone(
+                        connection,
+                        workspace_id=self.workspace_id,
+                        run_id=run_id,
+                        key=audit_hash_key,
+                        policy_version=policy_version,
+                        purged_at=current,
+                        placeholder="?",
+                    )
+                    tombstones_written += 1
+
+                deleted_checkpoints = max(0, expired_checkpoints)
+                deleted_claims = 0
+                deleted_runs = 0
+                deleted_cases = 0
+
+                if run_ids_list:
+                    run_placeholders = ",".join("?" for _ in run_ids_list)
+                    deleted_checkpoints += max(
+                        0,
+                        connection.execute(
+                            f"DELETE FROM private_run_checkpoints WHERE workspace_id=? AND run_id IN ({run_placeholders})",
+                            (self.workspace_id, *run_ids_list),
+                        ).rowcount,
+                    )
+                    connection.execute(
+                        f"DELETE FROM review_envelope_requests WHERE workspace_id=? AND run_id IN ({run_placeholders})",
+                        (self.workspace_id, *run_ids_list),
+                    )
+                    for claim_table in ("model_review_claims", "ticket_reply_claims", "published_run_claims"):
+                        deleted_claims += max(
+                            0,
+                            connection.execute(
+                                f"DELETE FROM {claim_table} WHERE workspace_id=? AND run_id IN ({run_placeholders})",
+                                (self.workspace_id, *run_ids_list),
+                            ).rowcount,
+                        )
+                    deleted_runs += max(
+                        0,
+                        connection.execute(
+                            f"DELETE FROM runs WHERE workspace_id=? AND id IN ({run_placeholders})",
+                            (self.workspace_id, *run_ids_list),
+                        ).rowcount,
+                    )
+
+                if case_ids_list:
+                    case_placeholders = ",".join("?" for _ in case_ids_list)
+                    for claim_table in ("ticket_reply_claims", "published_run_claims", "auto_triage_claims"):
+                        deleted_claims += max(
+                            0,
+                            connection.execute(
+                                f"DELETE FROM {claim_table} WHERE workspace_id=? AND case_id IN ({case_placeholders})",
+                                (self.workspace_id, *case_ids_list),
+                            ).rowcount,
+                        )
+                    deleted_cases += max(
+                        0,
+                        connection.execute(
+                            f"DELETE FROM cases WHERE workspace_id=? AND id IN ({case_placeholders})",
+                            (self.workspace_id, *case_ids_list),
+                        ).rowcount,
+                    )
+                    monitor_row = connection.execute(
+                        "SELECT payload FROM monitor_state WHERE workspace_id=? AND id='jira'",
+                        (self.workspace_id,),
+                    ).fetchone()
+                    if monitor_row is not None:
+                        try:
+                            monitor_payload = json.loads(monitor_row["payload"])
+                        except (TypeError, ValueError):
+                            monitor_payload = None
+                        if isinstance(monitor_payload, dict):
+                            case_id_set = set(case_ids_list)
+                            if isinstance(monitor_payload.get("seen_keys"), list):
+                                monitor_payload["seen_keys"] = [
+                                    key for key in monitor_payload["seen_keys"] if key not in case_id_set
+                                ]
+                            if isinstance(monitor_payload.get("pending_attempts"), dict):
+                                for cid in case_ids_list:
+                                    monitor_payload["pending_attempts"].pop(cid, None)
+                                if isinstance(monitor_payload.get("monitor_status"), dict):
+                                    monitor_payload["monitor_status"]["retry_pending_count"] = len(
+                                        monitor_payload["pending_attempts"]
+                                    )
+                            if isinstance(monitor_payload.get("local_tags"), dict):
+                                for cid in case_ids_list:
+                                    monitor_payload["local_tags"].pop(cid, None)
+                            connection.execute(
+                                "UPDATE monitor_state SET payload=? WHERE workspace_id=? AND id='jira'",
+                                (
+                                    json.dumps(monitor_payload, separators=(",", ":"), sort_keys=True),
+                                    self.workspace_id,
+                                ),
+                            )
+
+                purge_id: str | None = None
+                if deleted_cases or deleted_runs or deleted_checkpoints or deleted_claims or tombstones_written:
+                    purge_id = uuid4().hex
+                    connection.execute(
+                        """INSERT INTO content_purge_events(
+                               workspace_id,purge_id,policy_version,retention_days,purged_at,actor_id,
+                               deleted_cases,deleted_runs,deleted_checkpoints,deleted_claims,tombstones_written
+                           ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            self.workspace_id,
+                            purge_id,
+                            policy_version,
+                            int(retention_days),
+                            current_iso,
+                            actor_id,
+                            deleted_cases,
+                            deleted_runs,
+                            deleted_checkpoints,
+                            deleted_claims,
+                            tombstones_written,
+                        ),
+                    )
+                connection.commit()
+                return {
+                    "executed": True,
+                    "dry_run": False,
+                    "purge_id": purge_id,
+                    "policy_version": policy_version,
+                    "retention_days": int(retention_days),
+                    "enabled": bool(policy["enabled"]),
+                    "enforcement": str(policy["enforcement"]),
+                    "as_of": current_iso,
+                    "cutoff_at": classification.preview["cutoff_at"],
+                    "preview": classification.preview,
+                    "deleted_cases": deleted_cases,
+                    "deleted_runs": deleted_runs,
+                    "deleted_checkpoints": deleted_checkpoints,
+                    "deleted_claims": deleted_claims,
+                    "tombstones_written": tombstones_written,
+                    "purged_case_ids": tuple(case_ids_list),
+                    "purged_run_ids": tuple(run_ids_list),
+                }
+            except Exception:
+                connection.rollback()
+                raise
+
+    def load_content_purge_events(self, limit: int = 50) -> list[dict[str, object]]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Content purge audit limit must be from 1 to 100.")
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """SELECT purge_id,policy_version,retention_days,purged_at,actor_id,
+                          deleted_cases,deleted_runs,deleted_checkpoints,deleted_claims,tombstones_written
+                   FROM content_purge_events WHERE workspace_id=?
+                   ORDER BY purged_at DESC, purge_id DESC LIMIT ?""",
+                (self.workspace_id, limit),
+            ).fetchall()
+        return [
+            {
+                "purge_id": str(row["purge_id"]),
+                "policy_version": int(row["policy_version"]),
+                "retention_days": int(row["retention_days"]),
+                "purged_at": str(row["purged_at"]),
+                "actor_id": str(row["actor_id"]) if row["actor_id"] else None,
+                "deleted_cases": int(row["deleted_cases"]),
+                "deleted_runs": int(row["deleted_runs"]),
+                "deleted_checkpoints": int(row["deleted_checkpoints"]),
+                "deleted_claims": int(row["deleted_claims"]),
+                "tombstones_written": int(row["tombstones_written"]),
+            }
+            for row in rows
+        ]
+
+    def is_case_purged(self, case_id: str) -> bool:
+        return case_id in self.purged_case_ids([case_id])
+
+    def purged_case_ids(self, case_ids: list[str]) -> set[str]:
+        with closing(self._connect()) as connection:
+            return _purged_case_ids_in_tx(connection, self.workspace_id, case_ids, "?")
 
     def claim_auto_triage(
         self,
@@ -3067,6 +3669,7 @@ class LocalStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(connection, self.workspace_id, case_id, "?")
             row = connection.execute(
                 "SELECT state, attempts, lease_until FROM auto_triage_claims "
                 "WHERE workspace_id=? AND case_id=?",
@@ -3293,6 +3896,7 @@ class LocalStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             _ensure_case_not_purged(connection, self.workspace_id, run.case_id, "?")
+            _ensure_run_not_purged(connection, self.workspace_id, run.id, "?")
             current_metadata = connection.execute(
                 "SELECT terminal_at FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run.id),
@@ -4209,7 +4813,9 @@ class LocalStore:
             or not re.fullmatch(r"[a-f0-9-]{36}", device_id)
             or not run_id or len(run_id) > 128
             or not re.fullmatch(r"[a-f0-9]{32}", request_id)
-            or approval_version < 1
+            or isinstance(approval_version, bool)
+            or not isinstance(approval_version, int)
+            or approval_version < 0
             or not re.fullmatch(r"[a-f0-9]{64}", source_snapshot_hash)
             or expires_at.tzinfo is None or expires_at.utcoffset() is None
             or now.tzinfo is None or now.utcoffset() is None
@@ -4221,11 +4827,14 @@ class LocalStore:
         with closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_review_runner(connection, runner_id)
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             run_row = connection.execute(
                 "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run_id),
             ).fetchone()
             run = WorkflowResult.model_validate(json.loads(run_row["payload"])) if run_row else None
+            if run is not None:
+                _ensure_case_not_purged(connection, self.workspace_id, run.case_id, "?")
             if (
                 run is None or run.status not in {"awaiting_human", "approved", "edited"}
                 or run.approval_version != approval_version
@@ -4325,6 +4934,8 @@ class LocalStore:
         metadata_input = self._validate_event_input(case_id, event_type, metadata)
         with closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(connection, self.workspace_id, case_id, "?")
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             event = self._insert_run_event(
                 connection,
                 workspace_id=self.workspace_id,
@@ -4360,6 +4971,8 @@ class LocalStore:
         )
         with closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            _ensure_case_not_purged(connection, self.workspace_id, case_id, "?")
+            _ensure_run_not_purged(connection, self.workspace_id, run_id, "?")
             row = connection.execute(
                 "SELECT payload FROM runs WHERE workspace_id=? AND id=?",
                 (self.workspace_id, run_id),
@@ -4525,6 +5138,8 @@ _SQLITE_RUNTIME_TABLES_NOT_IMPORTED_TO_POSTGRES = (
     "content_retention_policies",
     "content_retention_policy_events",
     "content_purge_tombstones",
+    "content_purge_run_tombstones",
+    "content_purge_events",
     "configuration_audit_events",
     "review_devices",
     "review_device_bootstrap_tokens",
@@ -4572,7 +5187,10 @@ def configured_store_path() -> Path:
 
 
 def configured_store() -> WorkflowStateStore:
-    postgres_url = os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip()
+    try:
+        postgres_url = read_secret_from_env("SUPPORT_WORKFLOW_DATABASE_URL")
+    except SecretSourceError as exc:
+        raise RuntimeError("PostgreSQL database configuration is invalid.") from exc
     if postgres_url:
         if os.getenv("PRIVATE_LOCAL_MODE", "").strip().lower() in {"1", "true", "yes"}:
             raise RuntimeError(

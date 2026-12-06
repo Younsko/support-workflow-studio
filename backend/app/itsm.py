@@ -563,7 +563,7 @@ async def create_public_comment(
             if callable(stream):
                 async with stream("POST", path, json=request_body) as response:
                     if not 200 <= response.status_code < 300:
-                        if 300 <= response.status_code or response.status_code >= 500:
+                        if 300 <= response.status_code < 400 or response.status_code >= 500:
                             raise JiraOutcomeUnknown(
                                 f"Jira returned HTTP {response.status_code}; inspect the ticket before retrying."
                             )
@@ -585,7 +585,7 @@ async def create_public_comment(
                 # Lightweight connector test doubles may only provide post().
                 response = await client.post(path, json=request_body)
                 if not 200 <= response.status_code < 300:
-                    if 300 <= response.status_code or response.status_code >= 500:
+                    if 300 <= response.status_code < 400 or response.status_code >= 500:
                         raise JiraOutcomeUnknown(
                             f"Jira returned HTTP {response.status_code}; inspect the ticket before retrying."
                         )

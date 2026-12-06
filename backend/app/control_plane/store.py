@@ -25,10 +25,34 @@ WORKSPACE_ROLES = frozenset(
     {"Owner", "Admin", "Builder", "Operator", "Approver", "Viewer"}
 )
 _SAFE_WORKSPACE_ID = re.compile(r"^[a-f0-9]{32}$")
-CURRENT_SCHEMA_VERSION = 18
+_SAFE_UUID = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
+_HEX_64 = re.compile(r"^[a-f0-9]{64}$")
+CURRENT_SCHEMA_VERSION = 19
 _SCHEMA_MIGRATION_LOCK_KEY = 0x53575343504D4554
 _AUDIT_RETENTION_SWEEP_LOCK_KEY = 0x5357534155444954
 _RUNNER_HANDOFF_SWEEP_LOCK_KEY = 0x53575348414E4446
+_REVIEW_RELAY_SWEEP_LOCK_KEY = 0x53575352454C4159
+_REVIEW_RELAY_RATE_WINDOW = timedelta(seconds=60)
+_REVIEW_RELAY_RATE_LIMIT = 30
+_ALLOWED_RELAY_ERROR_STATUSES = frozenset({401, 403, 404, 409, 422, 429, 500, 503})
+_ALLOWED_RELAY_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_signature",
+        "device_untrusted",
+        "device_revoked",
+        "replay_detected",
+        "rate_limited",
+        "run_not_eligible",
+        "case_unavailable",
+        "stale_ticket_snapshot",
+        "concurrent_modification",
+        "crypto_unavailable",
+        "runner_auth_unavailable",
+        "runner_storage_unavailable",
+        "upstream_error",
+    }
+)
 _ADMIN_RATE_WINDOW = timedelta(hours=1)
 _INVITATION_RATE_LIMIT = 10
 _RUNNER_ENROLLMENT_RATE_LIMIT = 5
@@ -428,6 +452,41 @@ class PostgresControlPlaneStore:
                 "UPDATE cp_runners r SET last_event_sequence=GREATEST(r.last_event_sequence,COALESCE((SELECT MAX(e.sequence) FROM cp_runner_events e WHERE e.workspace_id=r.workspace_id AND e.runner_id=r.id),0))",
             ),
             18: (),
+            19: (
+                """CREATE TABLE IF NOT EXISTS cp_review_relay_requests (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES cp_workspaces(id) ON DELETE CASCADE,
+                    runner_id TEXT NOT NULL REFERENCES cp_runners(id) ON DELETE CASCADE,
+                    request_id TEXT NOT NULL CHECK(length(request_id)=32),
+                    requester_subject TEXT NOT NULL,
+                    requester_role TEXT NOT NULL CHECK(requester_role IN ('Owner','Admin','Builder','Operator','Approver','Viewer')),
+                    device_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL CHECK(length(run_id) BETWEEN 1 AND 128),
+                    approval_version INTEGER NOT NULL CHECK(approval_version >= 0),
+                    source_snapshot_hash TEXT NOT NULL CHECK(length(source_snapshot_hash)=64),
+                    request_expires_at TIMESTAMPTZ NOT NULL,
+                    signature TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','processing','completed','rejected')),
+                    lease_owner TEXT,
+                    lease_until TIMESTAMPTZ,
+                    envelope_json JSONB,
+                    error_status INTEGER,
+                    error_code TEXT,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    completed_at TIMESTAMPTZ,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    UNIQUE(workspace_id, runner_id, request_id)
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_review_relay_requests_poll ON cp_review_relay_requests(workspace_id, runner_id, status, expires_at)",
+                "CREATE INDEX IF NOT EXISTS cp_review_relay_requests_by_expiry ON cp_review_relay_requests(expires_at)",
+                """CREATE TABLE IF NOT EXISTS cp_review_relay_rate_limits (
+                    workspace_id TEXT NOT NULL REFERENCES cp_workspaces(id) ON DELETE CASCADE,
+                    runner_id TEXT NOT NULL REFERENCES cp_runners(id) ON DELETE CASCADE,
+                    actor_subject TEXT NOT NULL,
+                    occurred_at TIMESTAMPTZ NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS cp_review_relay_rate_limits_window ON cp_review_relay_rate_limits(workspace_id, runner_id, actor_subject, occurred_at)",
+            ),
         }
         with self._connect() as connection:
             # Horizontal control-plane instances can initialize against the same
@@ -2112,3 +2171,475 @@ class PostgresControlPlaneStore:
             "previous_credential_expires_at": previous_expiry.isoformat(),
             "credential_renewed": True,
         }
+
+    @staticmethod
+    def _format_relay_timestamp(value: datetime) -> str:
+        return (
+            value.astimezone(UTC)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+
+    @staticmethod
+    def _check_review_relay_rate_limit(
+        connection,
+        *,
+        workspace_id: str,
+        runner_id: str,
+        actor_subject: str,
+        now: datetime,
+        limit: int = _REVIEW_RELAY_RATE_LIMIT,
+    ) -> None:
+        lock_material = f"review-relay:{workspace_id}:{runner_id}:{actor_subject}"
+        lock_key = int.from_bytes(
+            hashlib.sha256(lock_material.encode("utf-8")).digest()[:8],
+            "big",
+            signed=True,
+        )
+        connection.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+        cutoff = now - _REVIEW_RELAY_RATE_WINDOW
+        recent = connection.execute(
+            """SELECT occurred_at FROM cp_review_relay_rate_limits
+               WHERE workspace_id=%s AND runner_id=%s AND actor_subject=%s AND occurred_at>%s
+               ORDER BY occurred_at ASC LIMIT %s""",
+            (workspace_id, runner_id, actor_subject, cutoff, limit),
+        ).fetchall()
+        if len(recent) >= limit:
+            retry_after = math.ceil(
+                (recent[0]["occurred_at"] + _REVIEW_RELAY_RATE_WINDOW - now).total_seconds()
+            )
+            raise RateLimitExceeded(retry_after)
+        connection.execute(
+            """INSERT INTO cp_review_relay_rate_limits(
+                   workspace_id, runner_id, actor_subject, occurred_at
+               ) VALUES (%s, %s, %s, %s)""",
+            (workspace_id, runner_id, actor_subject, now),
+        )
+        connection.execute(
+            "DELETE FROM cp_review_relay_rate_limits WHERE workspace_id=%s AND runner_id=%s AND occurred_at<=%s",
+            (workspace_id, runner_id, now - timedelta(days=2)),
+        )
+
+    def create_review_relay_request(
+        self,
+        workspace_id: str,
+        runner_id: str,
+        principal: Principal,
+        *,
+        device_id: str,
+        run_id: str,
+        approval_version: int,
+        source_snapshot_hash: str,
+        request_id: str,
+        request_expires_at: datetime,
+        signature: str,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Queue an opaque, signed private-review request for runner pickup."""
+        self._validate_workspace_id(workspace_id)
+        if not _SAFE_WORKSPACE_ID.fullmatch(runner_id):
+            raise WorkspaceNotFound(runner_id)
+        if (
+            not _SAFE_UUID.fullmatch(device_id)
+            or not isinstance(run_id, str)
+            or not 1 <= len(run_id) <= 128
+            or isinstance(approval_version, bool)
+            or not isinstance(approval_version, int)
+            or approval_version < 0
+            or not _HEX_64.fullmatch(source_snapshot_hash)
+            or not _SAFE_WORKSPACE_ID.fullmatch(request_id)
+            or not isinstance(signature, str)
+            or not 86 <= len(signature) <= 128
+            or request_expires_at.tzinfo is None
+            or request_expires_at.utcoffset() is None
+        ):
+            raise ValueError("The review relay request binding is invalid.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        req_exp = request_expires_at.astimezone(UTC)
+        if req_exp <= timestamp or (req_exp - timestamp).total_seconds() > 120:
+            raise ValueError("The review relay request expiry is invalid or expired.")
+        relay_id = uuid4().hex
+        try:
+            with self._connect() as connection:
+                role = self._require_member(connection, workspace_id, principal.subject)
+                runner = connection.execute(
+                    """SELECT id, expires_at, revoked_at FROM cp_runners
+                       WHERE id=%s AND workspace_id=%s FOR SHARE""",
+                    (runner_id, workspace_id),
+                ).fetchone()
+                if (
+                    runner is None
+                    or runner["revoked_at"] is not None
+                    or runner["expires_at"] <= timestamp
+                ):
+                    raise WorkspaceNotFound(runner_id)
+                self._check_review_relay_rate_limit(
+                    connection,
+                    workspace_id=workspace_id,
+                    runner_id=runner_id,
+                    actor_subject=principal.subject,
+                    now=timestamp,
+                )
+                connection.execute(
+                    """DELETE FROM cp_review_relay_requests
+                       WHERE workspace_id=%s AND runner_id=%s AND expires_at<=%s""",
+                    (workspace_id, runner_id, timestamp),
+                )
+                connection.execute(
+                    """INSERT INTO cp_review_relay_requests(
+                           id, workspace_id, runner_id, request_id,
+                           requester_subject, requester_role, device_id,
+                           run_id, approval_version, source_snapshot_hash,
+                           request_expires_at, signature, status,
+                           created_at, expires_at
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)""",
+                    (
+                        relay_id,
+                        workspace_id,
+                        runner_id,
+                        request_id,
+                        principal.subject,
+                        role,
+                        device_id,
+                        run_id,
+                        approval_version,
+                        source_snapshot_hash,
+                        req_exp,
+                        signature,
+                        timestamp,
+                        req_exp,
+                    ),
+                )
+                self._audit(
+                    connection,
+                    workspace_id=workspace_id,
+                    actor_subject=principal.subject,
+                    event_type="review_relay.requested",
+                    target_type="runner",
+                    target_id=runner_id,
+                    now=timestamp,
+                )
+        except Exception as exc:
+            try:
+                import psycopg
+
+                if isinstance(exc, psycopg.errors.UniqueViolation):
+                    raise WorkspaceConflict(
+                        "This review relay request ID has already been used."
+                    ) from exc
+            except ImportError:
+                pass
+            raise
+        return {
+            "status": "pending",
+            "request_id": request_id,
+            "workspace_id": workspace_id,
+            "runner_id": runner_id,
+            "expires_at": self._format_relay_timestamp(req_exp),
+        }
+
+    def claim_pending_review_relay_requests(
+        self,
+        runner_id: str,
+        token: str,
+        *,
+        lease_owner: str | None = None,
+        limit: int = 10,
+        lease_seconds: int = 10,
+        now: datetime | None = None,
+    ) -> list[dict[str, object]]:
+        """Authenticate the runner and atomically lease pending relay requests."""
+        if not _SAFE_WORKSPACE_ID.fullmatch(runner_id) or len(token) < 32:
+            raise RunnerCredentialInvalid("Runner credential is invalid.")
+        if not 1 <= limit <= 50 or not 1 <= lease_seconds <= 30:
+            raise ValueError("Relay claim parameters are out of range.")
+        owner = lease_owner or uuid4().hex
+        if not _SAFE_WORKSPACE_ID.fullmatch(owner):
+            raise ValueError("Relay lease owner must be a 32-char hex identifier.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        lease_until = timestamp + timedelta(seconds=lease_seconds)
+        supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._connect() as connection:
+            runner = connection.execute(
+                """SELECT workspace_id, token_hash, previous_token_hash,
+                          previous_token_expires_at, expires_at, revoked_at
+                   FROM cp_runners WHERE id=%s FOR SHARE""",
+                (runner_id,),
+            ).fetchone()
+            if (
+                runner is None
+                or not _runner_credential_matches(runner, supplied_hash, now=timestamp)
+            ):
+                raise RunnerCredentialInvalid("Runner credential is invalid.")
+            rows = connection.execute(
+                """WITH claimed AS (
+                       SELECT req.id
+                       FROM cp_review_relay_requests AS req
+                       JOIN cp_memberships AS m
+                         ON m.workspace_id=req.workspace_id
+                        AND m.subject=req.requester_subject
+                       WHERE req.workspace_id=%s
+                         AND req.runner_id=%s
+                         AND req.expires_at>%s
+                         AND (
+                             req.status='pending'
+                             OR (req.status='processing' AND req.lease_until<=%s)
+                         )
+                       ORDER BY req.created_at ASC, req.id ASC
+                       LIMIT %s
+                       FOR UPDATE OF req SKIP LOCKED
+                   )
+                   UPDATE cp_review_relay_requests AS req
+                   SET status='processing',
+                       lease_owner=%s,
+                       lease_until=%s
+                   FROM claimed, cp_memberships AS m
+                   WHERE req.id=claimed.id
+                     AND m.workspace_id=req.workspace_id
+                     AND m.subject=req.requester_subject
+                   RETURNING req.request_id, req.workspace_id, req.runner_id,
+                             req.requester_subject, m.role AS requester_role,
+                             req.device_id, req.run_id, req.approval_version,
+                             req.source_snapshot_hash, req.request_expires_at,
+                             req.signature, req.lease_owner""",
+                (
+                    runner["workspace_id"],
+                    runner_id,
+                    timestamp,
+                    timestamp,
+                    limit,
+                    owner,
+                    lease_until,
+                ),
+            ).fetchall()
+        return [
+            {
+                "request_id": str(row["request_id"]),
+                "workspace_id": str(row["workspace_id"]),
+                "runner_id": str(row["runner_id"]),
+                "requester_subject": str(row["requester_subject"]),
+                "requester_role": str(row["requester_role"]),
+                "device_id": str(row["device_id"]),
+                "run_id": str(row["run_id"]),
+                "approval_version": int(row["approval_version"]),
+                "source_snapshot_hash": str(row["source_snapshot_hash"]),
+                "expires_at": self._format_relay_timestamp(row["request_expires_at"]),
+                "signature": str(row["signature"]),
+                "lease_owner": str(row["lease_owner"]),
+            }
+            for row in rows
+        ]
+
+    def complete_review_relay_request(
+        self,
+        runner_id: str,
+        token: str,
+        request_id: str,
+        *,
+        status: Literal["completed", "rejected"],
+        lease_owner: str | None = None,
+        envelope: dict[str, object] | None = None,
+        error_status: int | None = None,
+        error_code: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Store an opaque encrypted envelope or allowlisted rejection from the runner."""
+        if not _SAFE_WORKSPACE_ID.fullmatch(runner_id) or len(token) < 32:
+            raise RunnerCredentialInvalid("Runner credential is invalid.")
+        if not _SAFE_WORKSPACE_ID.fullmatch(request_id):
+            raise WorkspaceNotFound(request_id)
+        if status not in {"completed", "rejected"}:
+            raise ValueError("Unsupported relay completion status.")
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._connect() as connection:
+            runner = connection.execute(
+                """SELECT workspace_id, token_hash, previous_token_hash,
+                          previous_token_expires_at, expires_at, revoked_at
+                   FROM cp_runners WHERE id=%s FOR SHARE""",
+                (runner_id,),
+            ).fetchone()
+            if (
+                runner is None
+                or not _runner_credential_matches(runner, supplied_hash, now=timestamp)
+            ):
+                raise RunnerCredentialInvalid("Runner credential is invalid.")
+            row = connection.execute(
+                """SELECT id, workspace_id, runner_id, request_id, device_id,
+                          run_id, approval_version, source_snapshot_hash,
+                          request_expires_at, status, lease_owner, expires_at
+                   FROM cp_review_relay_requests
+                   WHERE workspace_id=%s AND runner_id=%s AND request_id=%s
+                   FOR UPDATE""",
+                (runner["workspace_id"], runner_id, request_id),
+            ).fetchone()
+            if row is None or row["expires_at"] <= timestamp:
+                raise WorkspaceNotFound(request_id)
+            if row["status"] != "processing":
+                raise WorkspaceConflict("Review relay request is no longer processing.")
+            if lease_owner is not None and row["lease_owner"] != lease_owner:
+                raise WorkspaceConflict("Review relay lease mismatch.")
+            if status == "completed":
+                if (
+                    not isinstance(envelope, dict)
+                    or set(envelope)
+                    != {
+                        "protocol_version",
+                        "binding",
+                        "ephemeral_public_key",
+                        "salt",
+                        "iv",
+                        "ciphertext",
+                    }
+                    or envelope.get("protocol_version") != "sws-review-v1"
+                ):
+                    raise ValueError("Completed relay response requires a valid envelope.")
+                binding = envelope.get("binding")
+                expected_expires = self._format_relay_timestamp(row["request_expires_at"])
+                if (
+                    not isinstance(binding, dict)
+                    or binding.get("protocol_version") != "sws-review-v1"
+                    or binding.get("workspace_id") != row["workspace_id"]
+                    or binding.get("runner_id") != row["runner_id"]
+                    or binding.get("device_id") != row["device_id"]
+                    or binding.get("run_id") != row["run_id"]
+                    or binding.get("approval_version") != int(row["approval_version"])
+                    or isinstance(binding.get("approval_version"), bool)
+                    or binding.get("source_snapshot_hash") != row["source_snapshot_hash"]
+                    or binding.get("request_id") != row["request_id"]
+                    or binding.get("expires_at") != expected_expires
+                ):
+                    raise WorkspaceConflict("Envelope binding does not match the relay request.")
+                connection.execute(
+                    """UPDATE cp_review_relay_requests
+                       SET status='completed',
+                           envelope_json=%s,
+                           error_status=NULL,
+                           error_code=NULL,
+                           lease_owner=NULL,
+                           lease_until=NULL,
+                           completed_at=%s
+                       WHERE id=%s""",
+                    (self._jsonb(envelope), timestamp, row["id"]),
+                )
+            else:
+                if (
+                    isinstance(error_status, bool)
+                    or error_status not in _ALLOWED_RELAY_ERROR_STATUSES
+                    or not isinstance(error_code, str)
+                    or error_code not in _ALLOWED_RELAY_ERROR_CODES
+                ):
+                    raise ValueError("Rejected relay response requires an allowlisted error code and status.")
+                connection.execute(
+                    """UPDATE cp_review_relay_requests
+                       SET status='rejected',
+                           envelope_json=NULL,
+                           error_status=%s,
+                           error_code=%s,
+                           lease_owner=NULL,
+                           lease_until=NULL,
+                           completed_at=%s
+                       WHERE id=%s""",
+                    (error_status, error_code, timestamp, row["id"]),
+                )
+        return {"request_id": request_id, "status": status}
+
+    def get_review_relay_request(
+        self,
+        workspace_id: str,
+        subject: str,
+        request_id: str,
+        *,
+        runner_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Return status and opaque envelope or error metadata for the requesting member."""
+        self._validate_workspace_id(workspace_id)
+        if not _SAFE_WORKSPACE_ID.fullmatch(request_id):
+            raise WorkspaceNotFound(request_id)
+        if runner_id is not None and not _SAFE_WORKSPACE_ID.fullmatch(runner_id):
+            raise WorkspaceNotFound(runner_id)
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._connect() as connection:
+            self._require_member(connection, workspace_id, subject)
+            if runner_id is None:
+                row = connection.execute(
+                    """SELECT req.request_id, req.workspace_id, req.runner_id,
+                              req.requester_subject, req.status, req.envelope_json,
+                              req.error_status, req.error_code, req.expires_at,
+                              r.revoked_at AS runner_revoked_at,
+                              r.expires_at AS runner_expires_at
+                       FROM cp_review_relay_requests AS req
+                       JOIN cp_runners AS r
+                         ON r.id=req.runner_id AND r.workspace_id=req.workspace_id
+                       WHERE req.workspace_id=%s AND req.request_id=%s""",
+                    (workspace_id, request_id),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """SELECT req.request_id, req.workspace_id, req.runner_id,
+                              req.requester_subject, req.status, req.envelope_json,
+                              req.error_status, req.error_code, req.expires_at,
+                              r.revoked_at AS runner_revoked_at,
+                              r.expires_at AS runner_expires_at
+                       FROM cp_review_relay_requests AS req
+                       JOIN cp_runners AS r
+                         ON r.id=req.runner_id AND r.workspace_id=req.workspace_id
+                       WHERE req.workspace_id=%s AND req.runner_id=%s AND req.request_id=%s""",
+                    (workspace_id, runner_id, request_id),
+                ).fetchone()
+        if (
+            row is None
+            or row["requester_subject"] != subject
+            or row["expires_at"] <= timestamp
+            or row["runner_revoked_at"] is not None
+            or row["runner_expires_at"] <= timestamp
+        ):
+            raise WorkspaceNotFound(request_id)
+        result: dict[str, object] = {
+            "status": str(row["status"]),
+            "request_id": str(row["request_id"]),
+            "workspace_id": str(row["workspace_id"]),
+            "runner_id": str(row["runner_id"]),
+            "expires_at": self._format_relay_timestamp(row["expires_at"]),
+        }
+        if row["status"] == "completed":
+            envelope = row["envelope_json"]
+            if isinstance(envelope, str):
+                envelope = json.loads(envelope)
+            result["envelope"] = envelope
+        elif row["status"] == "rejected":
+            result["error_status"] = int(row["error_status"])
+            result["error_code"] = str(row["error_code"])
+        return result
+
+    def purge_expired_review_relay_requests(self, *, batch_size: int = 500) -> int:
+        """Remove expired relay requests in bounded batches across workers."""
+        if not 1 <= batch_size <= 5000:
+            raise ValueError("Relay purge batch size must be from 1 to 5000.")
+        deleted_total = 0
+        with self._connect() as connection:
+            acquired = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(%s) AS acquired",
+                (_REVIEW_RELAY_SWEEP_LOCK_KEY,),
+            ).fetchone()
+            if not acquired["acquired"]:
+                return 0
+            while True:
+                deleted = connection.execute(
+                    """WITH expired AS (
+                           SELECT id FROM cp_review_relay_requests
+                           WHERE expires_at<=clock_timestamp()
+                           ORDER BY expires_at LIMIT %s
+                       )
+                       DELETE FROM cp_review_relay_requests AS req
+                       USING expired WHERE req.id=expired.id""",
+                    (batch_size,),
+                ).rowcount
+                deleted_total += deleted
+                if deleted < batch_size:
+                    break
+            connection.execute(
+                "DELETE FROM cp_review_relay_rate_limits WHERE occurred_at<=clock_timestamp() - interval '2 days'"
+            )
+        return deleted_total

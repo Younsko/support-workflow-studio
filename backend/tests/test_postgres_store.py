@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from app.fixtures import demo_cases
@@ -2405,4 +2406,96 @@ def test_postgres_outbox_pauses_and_resumes_after_authorization_repair(store: Po
     assert store.run_event_outbox_counts() == {
         "pending": 0, "leased": 1, "delivered": 0, "paused": 0,
     }
+
+
+def test_postgres_review_devices_approval_version_zero_revoke_matrix_and_bootstrap_conflict(
+    store: PostgresStore,
+) -> None:
+    runner_id = "b" * 32
+    store.bind_runner_identity("a" * 32, runner_id)
+    now = datetime.now(UTC)
+    owner_id = "1" * 64
+    admin_id = "2" * 64
+    viewer_a = "3" * 64
+    viewer_b = "4" * 64
+    key = "A" * 87
+
+    owner_dev = str(uuid4())
+    viewer_a_dev = str(uuid4())
+    viewer_b_dev = str(uuid4())
+    store.create_review_device_bootstrap_token(
+        runner_id=runner_id, token="pg-bootstrap-token-0123456789abcdef",
+        created_at=now, expires_at=now + timedelta(minutes=10),
+    )
+    store.bootstrap_review_device(
+        runner_id=runner_id, token="pg-bootstrap-token-0123456789abcdef",
+        member_id=owner_id, device_id=owner_dev, request_id="1" * 32,
+        ecdh_public_key=key, signing_public_key=key,
+        created_at=now, expires_at=now + timedelta(minutes=10), actor_role="Owner",
+    )
+    # Second bootstrap while approved device exists fails closed
+    with pytest.raises(ValueError, match="already trusted"):
+        store.create_review_device_bootstrap_token(
+            runner_id=runner_id, token="pg-bootstrap-token-second-0123456789",
+            created_at=now, expires_at=now + timedelta(minutes=10),
+        )
+    with pytest.raises(ValueError, match="invalid or expired|already"):
+        store.bootstrap_review_device(
+            runner_id=runner_id, token="pg-bootstrap-token-0123456789abcdef",
+            member_id=owner_id, device_id=str(uuid4()), request_id="2" * 32,
+            ecdh_public_key=key, signing_public_key=key,
+            created_at=now, expires_at=now + timedelta(minutes=10), actor_role="Owner",
+        )
+
+    for dev_id, mem_id, req_id in (
+        (viewer_a_dev, viewer_a, "3" * 32),
+        (viewer_b_dev, viewer_b, "4" * 32),
+    ):
+        store.enroll_review_device(
+            runner_id=runner_id, member_id=mem_id, device_id=dev_id,
+            request_id=req_id, ecdh_public_key=key, signing_public_key=key,
+            created_at=now, expires_at=now + timedelta(minutes=10), actor_role="Viewer",
+        )
+        store.approve_review_device(
+            runner_id=runner_id, device_id=dev_id, request_id=req_id,
+            approver_device_id=owner_dev, approver_member_id=owner_id,
+            approver_role="Owner", now=now,
+        )
+
+    # approval_version=0 claim succeeds; <0 and bool raise ValueError
+    case = demo_cases()[0]
+    store.save_case(case)
+    run_v0 = _run("RUN-PG-V0", case.id).model_copy(
+        update={"approval_version": 0, "source_snapshot_hash": "a" * 64}
+    )
+    store.save_run(run_v0)
+    assert store.claim_review_envelope_request(
+        runner_id=runner_id, member_id=owner_id, device_id=owner_dev,
+        run_id=run_v0.id, request_id="5" * 32, approval_version=0,
+        source_snapshot_hash="a" * 64, expires_at=now + timedelta(seconds=60), now=now,
+    ) is True
+    for bad_ver in (-1, False, True):
+        with pytest.raises(ValueError, match="binding is invalid"):
+            store.claim_review_envelope_request(
+                runner_id=runner_id, member_id=owner_id, device_id=owner_dev,
+                run_id=run_v0.id, request_id="6" * 32, approval_version=bad_ver,  # type: ignore[arg-type]
+                source_snapshot_hash="a" * 64, expires_at=now + timedelta(seconds=60), now=now,
+            )
+
+    # Cross-member revocation matrix
+    with pytest.raises(PermissionError):
+        store.revoke_review_device(
+            runner_id=runner_id, device_id=viewer_b_dev,
+            actor_member_id=viewer_a, actor_role="Viewer", now=now,
+        )
+    revoked_self = store.revoke_review_device(
+        runner_id=runner_id, device_id=viewer_a_dev,
+        actor_member_id=viewer_a, actor_role="Viewer", now=now,
+    )
+    assert revoked_self["status"] == "revoked"
+    revoked_by_admin = store.revoke_review_device(
+        runner_id=runner_id, device_id=viewer_b_dev,
+        actor_member_id=admin_id, actor_role="Admin", now=now,
+    )
+    assert revoked_by_admin["status"] == "revoked"
 

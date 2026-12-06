@@ -1,8 +1,9 @@
-"""Authenticated metadata-only control-plane API.
+"""Authenticated metadata-only control-plane API with opaque encrypted review relay.
 
 Run this ASGI app separately from the ticket runner. It accepts identity and
-workspace metadata only. Browser sign-in uses the configured OIDC provider;
-ticket content stays in the support runner and never passes through a relay here.
+workspace metadata plus opaque, client-signed/device-encrypted review relay
+envelopes. Plaintext ticket content stays in the support runner and is never
+readable by the control plane.
 """
 
 # FastAPI dependency calls in defaults are its standard injection syntax.
@@ -11,6 +12,8 @@ ticket content stays in the support runner and never passes through a relay here
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import ipaddress
 import logging
 import os
@@ -23,6 +26,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from fastapi import (
@@ -38,8 +42,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..http_ssl import ssl_verify_context
 from ..secret_sources import SecretSourceError, read_secret_from_env
 from .auth import (
     CONTROL_PLANE_SESSION_COOKIE,
@@ -111,6 +116,15 @@ async def _control_plane_lifespan(app: FastAPI):
             except Exception as exc:  # noqa: BLE001 - retry transient cleanup errors next hour.
                 logging.getLogger(__name__).warning(
                     "Expired runner-handoff cleanup failed (%s).",
+                    type(exc).__name__,
+                )
+            try:
+                await asyncio.to_thread(
+                    control_store.purge_expired_review_relay_requests
+                )
+            except Exception as exc:  # noqa: BLE001 - retry transient cleanup errors next hour.
+                logging.getLogger(__name__).warning(
+                    "Expired review-relay cleanup failed (%s).",
                     type(exc).__name__,
                 )
 
@@ -275,10 +289,229 @@ class RunnerActionAuthorization(BaseModel):
         "operate_ticket",
         "approve_draft",
         "manage_connections",
+        "manage_retention_policy",
         "publish_ticket_reply",
         "bootstrap_review_device",
         "approve_review_device",
     ]
+
+
+RelayErrorCode = Literal[
+    "invalid_request",
+    "invalid_signature",
+    "device_untrusted",
+    "device_revoked",
+    "replay_detected",
+    "rate_limited",
+    "run_not_eligible",
+    "case_unavailable",
+    "stale_ticket_snapshot",
+    "concurrent_modification",
+    "crypto_unavailable",
+    "runner_auth_unavailable",
+    "runner_storage_unavailable",
+    "upstream_error",
+]
+RelayErrorStatus = Literal[401, 403, 404, 409, 422, 429, 500, 503]
+
+_RELAY_ERROR_MESSAGES: dict[str, str] = {
+    "invalid_request": "The private review request is malformed or expired.",
+    "invalid_signature": "The private review request proof is invalid.",
+    "device_untrusted": "An approved review device for this member is required.",
+    "device_revoked": "The review device was revoked or is no longer trusted.",
+    "replay_detected": "This private review request has already been used.",
+    "rate_limited": "Private review is temporarily rate limited.",
+    "run_not_eligible": "The review is stale or not eligible for human review.",
+    "case_unavailable": "The ticket for this review is no longer available.",
+    "stale_ticket_snapshot": "The source ticket changed after this review was generated.",
+    "concurrent_modification": "The ticket or review changed while preparing the private packet.",
+    "crypto_unavailable": "Private review encryption is unavailable.",
+    "runner_auth_unavailable": "Runner identity is unavailable.",
+    "runner_storage_unavailable": "Runner review storage is unavailable.",
+    "upstream_error": "The runner could not prepare the private review packet.",
+}
+
+
+def _parse_relay_expiry(value: str) -> datetime:
+    if not isinstance(value, str) or len(value) != 24 or not value.endswith("Z"):
+        raise ValueError("The review envelope expiry must be canonical UTC time.")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("The review envelope expiry is invalid.") from exc
+    if (
+        parsed.tzinfo is None
+        or parsed.utcoffset() is None
+        or parsed.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        != value
+    ):
+        raise ValueError("The review envelope expiry must be canonical UTC time.")
+    return parsed.astimezone(UTC)
+
+
+def _decode_relay_fixed_bytes(
+    value: str, expected_length: int, *, allow_hex: bool = False
+) -> bytes:
+    if not isinstance(value, str):
+        raise TypeError("Binary relay field must be a string.")
+    if allow_hex and re.fullmatch(r"[0-9a-fA-F]+", value) and len(value) == expected_length * 2:
+        return bytes.fromhex(value)
+    if re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", value):
+        padded = value + "=" * (-len(value) % 4)
+        try:
+            decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("Binary relay field is invalid base64url.") from exc
+    elif re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", value):
+        padded = value + "=" * (-len(value) % 4)
+        try:
+            decoded = base64.b64decode(padded, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("Binary relay field is invalid base64.") from exc
+    else:
+        raise ValueError("Binary relay field encoding is invalid.")
+    if len(decoded) != expected_length:
+        raise ValueError("Binary relay field has an unexpected byte length.")
+    return decoded
+
+
+def _decode_relay_ciphertext(value: str) -> bytes:
+    if not isinstance(value, str) or len(value) > 1_400_000:
+        raise ValueError("Relay ciphertext encoding is invalid.")
+    if re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", value):
+        padded = value + "=" * (-len(value) % 4)
+        try:
+            decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("Relay ciphertext is invalid base64url.") from exc
+    elif re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", value):
+        padded = value + "=" * (-len(value) % 4)
+        try:
+            decoded = base64.b64decode(padded, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("Relay ciphertext is invalid base64.") from exc
+    else:
+        raise ValueError("Relay ciphertext encoding is invalid.")
+    if not 16 <= len(decoded) <= 1_000_016:
+        raise ValueError("Relay ciphertext size is out of bounds.")
+    return decoded
+
+
+class ReviewRelayRequestCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    device_id: str = Field(
+        pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+    )
+    run_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    approval_version: int = Field(ge=0)
+    source_snapshot_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    expires_at: str = Field(min_length=24, max_length=24)
+    signature: str = Field(min_length=86, max_length=128)
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_expires_at(cls, value: str) -> str:
+        _parse_relay_expiry(value)
+        return value
+
+    @field_validator("signature")
+    @classmethod
+    def validate_signature(cls, value: str) -> str:
+        _decode_relay_fixed_bytes(value, 64, allow_hex=True)
+        return value
+
+
+class ReviewRelayEnvelopeBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    protocol_version: Literal["sws-review-v1"]
+    workspace_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    runner_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    member_id: str = Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9._:-]+$")
+    device_id: str = Field(
+        pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+    )
+    run_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    approval_version: int = Field(ge=0)
+    source_snapshot_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    expires_at: str = Field(min_length=24, max_length=24)
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_expires_at(cls, value: str) -> str:
+        _parse_relay_expiry(value)
+        return value
+
+
+class ReviewRelayEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    protocol_version: Literal["sws-review-v1"]
+    binding: ReviewRelayEnvelopeBinding
+    ephemeral_public_key: str = Field(min_length=87, max_length=130)
+    salt: str = Field(min_length=43, max_length=64)
+    iv: str = Field(min_length=16, max_length=24)
+    ciphertext: str = Field(min_length=22, max_length=1_400_000)
+
+    @field_validator("ephemeral_public_key")
+    @classmethod
+    def validate_ephemeral_public_key(cls, value: str) -> str:
+        decoded = _decode_relay_fixed_bytes(value, 65)
+        if decoded[0] != 0x04:
+            raise ValueError("Ephemeral public key must be an uncompressed P-256 point.")
+        return value
+
+    @field_validator("salt")
+    @classmethod
+    def validate_salt(cls, value: str) -> str:
+        _decode_relay_fixed_bytes(value, 32)
+        return value
+
+    @field_validator("iv")
+    @classmethod
+    def validate_iv(cls, value: str) -> str:
+        _decode_relay_fixed_bytes(value, 12)
+        return value
+
+    @field_validator("ciphertext")
+    @classmethod
+    def validate_ciphertext(cls, value: str) -> str:
+        _decode_relay_ciphertext(value)
+        return value
+
+
+class ReviewRelayResponseSubmit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    status: Literal["completed", "rejected"]
+    lease_owner: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    envelope: ReviewRelayEnvelope | None = None
+    error_status: RelayErrorStatus | None = None
+    error_code: RelayErrorCode | None = None
+
+    @model_validator(mode="after")
+    def validate_payload_shape(self) -> ReviewRelayResponseSubmit:
+        if self.status == "completed":
+            if (
+                self.envelope is None
+                or self.error_status is not None
+                or self.error_code is not None
+            ):
+                raise ValueError("Completed relay response must include only envelope.")
+        else:
+            if (
+                self.envelope is not None
+                or self.error_status is None
+                or self.error_code is None
+            ):
+                raise ValueError(
+                    "Rejected relay response must include error_status and error_code."
+                )
+        return self
 
 
 class RunnerSessionHandoffRedeem(BaseModel):
@@ -473,33 +706,6 @@ def _clean_oidc_endpoint(value: object) -> str | None:
     return value
 
 
-def _oidc_discovery_url(issuer: str) -> str:
-    parsed = urlsplit(issuer)
-    path = parsed.path.rstrip("/")
-    return f"{parsed.scheme}://{parsed.netloc}{path}/.well-known/openid-configuration"
-
-
-def _clean_oidc_endpoint(value: object) -> str | None:
-    if not isinstance(value, str) or len(value) > 2048:
-        return None
-    try:
-        parsed = urlsplit(value)
-        port = parsed.port
-    except ValueError:
-        return None
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or (port is not None and not 1 <= port <= 65535)
-        or parsed.query
-        or parsed.fragment
-    ):
-        return None
-    return value
-
-
 def _slug_from_name(name: str) -> str:
     normalized = (
         unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
@@ -539,7 +745,12 @@ def get_control_plane_store(request: Request) -> PostgresControlPlaneStore:
             status_code=503,
             detail="Control-plane audit pseudonymization is not configured.",
         )
-    runner_dsn = os.getenv("SUPPORT_WORKFLOW_DATABASE_URL", "").strip()
+    try:
+        runner_dsn = read_secret_from_env("SUPPORT_WORKFLOW_DATABASE_URL")
+    except SecretSourceError as exc:
+        raise HTTPException(
+            status_code=503, detail="Database separation could not be verified."
+        ) from exc
     if runner_dsn:
         try:
             same_database = PostgresControlPlaneStore.database_target(dsn) == (
@@ -744,6 +955,7 @@ def create_control_plane_app(
                 timeout=httpx.Timeout(8.0, connect=3.0),
                 follow_redirects=False,
                 trust_env=False,
+                verify=ssl_verify_context(),
             ) as client:
                 discovery_response = await client.get(_oidc_discovery_url(oidc.issuer))
                 if not discovery_response.is_success:
@@ -873,7 +1085,7 @@ def create_control_plane_app(
             raise HTTPException(
                 status_code=429,
                 detail="Sign-in is temporarily rate limited.",
-                headers={"Retry-After": str(exc.retry_after)},
+                headers={"Retry-After": str(exc.retry_after_seconds)},
             ) from exc
         try:
             oidc = OIDCConfig.from_env()
@@ -890,6 +1102,7 @@ def create_control_plane_app(
                 timeout=httpx.Timeout(8.0, connect=3.0),
                 follow_redirects=False,
                 trust_env=False,
+                verify=ssl_verify_context(),
             ) as client:
                 discovery_response = await client.get(_oidc_discovery_url(oidc.issuer))
                 if not discovery_response.is_success:
@@ -1492,6 +1705,150 @@ def create_control_plane_app(
             [event.model_dump(mode="json", exclude_none=True) for event in body.events],
         )
         return {"accepted_event_ids": accepted_ids}
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/runners/{runner_id}/review-relay/requests",
+        status_code=202,
+    )
+    def create_review_relay_request(
+        workspace_id: str,
+        runner_id: str,
+        body: ReviewRelayRequestCreate,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        try:
+            request_expires_at = _parse_relay_expiry(body.expires_at)
+            return control_store.create_review_relay_request(
+                workspace_id,
+                runner_id,
+                principal,
+                device_id=body.device_id,
+                run_id=body.run_id,
+                approval_version=body.approval_version,
+                source_snapshot_hash=body.source_snapshot_hash,
+                request_id=body.request_id,
+                request_expires_at=request_expires_at,
+                signature=body.signature,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="The review relay request is invalid or expired.",
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            ) from exc
+
+    def _relay_poll_response(result: dict[str, object]) -> Response:
+        headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+        status = result["status"]
+        if status == "completed":
+            return JSONResponse(status_code=200, content=result, headers=headers)
+        if status == "rejected":
+            error_code = str(result.get("error_code", "upstream_error"))
+            error_status = int(result.get("error_status", 500))
+            return JSONResponse(
+                status_code=error_status,
+                content={
+                    "status": "rejected",
+                    "request_id": result["request_id"],
+                    "workspace_id": result["workspace_id"],
+                    "runner_id": result["runner_id"],
+                    "error_code": error_code,
+                    "detail": _RELAY_ERROR_MESSAGES.get(
+                        error_code,
+                        "The runner could not prepare the private review packet.",
+                    ),
+                },
+                headers=headers,
+            )
+        return JSONResponse(status_code=202, content=result, headers=headers)
+
+    @app.get("/api/v1/workspaces/{workspace_id}/review-relay/requests/{request_id}")
+    def get_review_relay_request(
+        workspace_id: str,
+        request_id: str,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> Response:
+        result = control_store.get_review_relay_request(
+            workspace_id, principal.subject, request_id
+        )
+        return _relay_poll_response(result)
+
+    @app.get(
+        "/api/v1/workspaces/{workspace_id}/runners/{runner_id}/review-relay/requests/{request_id}"
+    )
+    def get_runner_scoped_review_relay_request(
+        workspace_id: str,
+        runner_id: str,
+        request_id: str,
+        principal: Principal = Depends(current_principal),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> Response:
+        result = control_store.get_review_relay_request(
+            workspace_id, principal.subject, request_id, runner_id=runner_id
+        )
+        return _relay_poll_response(result)
+
+    @app.get("/api/v1/runners/{runner_id}/review-relay/requests")
+    def poll_pending_review_relay_requests(
+        runner_id: str,
+        response: Response,
+        limit: int = Query(default=10, ge=1, le=50),
+        runner_token: str = Header(
+            alias="X-Runner-Token", min_length=32, max_length=128
+        ),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, list[dict[str, object]]]:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        requests = control_store.claim_pending_review_relay_requests(
+            runner_id,
+            runner_token,
+            lease_owner=uuid4().hex,
+            limit=limit,
+            lease_seconds=10,
+        )
+        return {"requests": requests}
+
+    @app.post("/api/v1/runners/{runner_id}/review-relay/responses")
+    def submit_review_relay_response(
+        runner_id: str,
+        body: ReviewRelayResponseSubmit,
+        response: Response,
+        runner_token: str = Header(
+            alias="X-Runner-Token", min_length=32, max_length=128
+        ),
+        control_store: PostgresControlPlaneStore = Depends(get_control_plane_store),
+    ) -> dict[str, object]:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        try:
+            return control_store.complete_review_relay_request(
+                runner_id,
+                runner_token,
+                body.request_id,
+                status=body.status,
+                lease_owner=body.lease_owner,
+                envelope=(
+                    body.envelope.model_dump(mode="json")
+                    if body.envelope is not None
+                    else None
+                ),
+                error_status=body.error_status,
+                error_code=body.error_code,
+            )
+        except ValueError as exc:
+            if isinstance(exc, WorkspaceConflict):
+                raise
+            raise HTTPException(
+                status_code=422,
+                detail="The review relay response is invalid.",
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            ) from exc
 
     static_dir = Path(__file__).resolve().parents[1] / "static"
 

@@ -428,3 +428,173 @@ def test_private_review_endpoint_encrypts_the_exact_review_for_approved_device(m
         "signature": signature,
     })
     assert replay.status_code == 409
+
+
+def test_private_review_envelope_accepts_approval_version_zero_and_rejects_negative_or_bool(
+    monkeypatch, tmp_path
+) -> None:
+    serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
+    ec = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ec")
+    hashes = pytest.importorskip("cryptography.hazmat.primitives.hashes")
+    utils = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.utils")
+
+    actor = {**_ACTOR, "role": "Owner"}
+    store = LocalStore(tmp_path / "private-review-v0.sqlite3")
+    store.bind_runner_identity(actor["workspace_id"], actor["runner_id"])
+    now = datetime.now(UTC)
+    device_id = str(uuid4())
+    ecdh_private_key = ec.generate_private_key(ec.SECP256R1())
+    signing_private_key = ec.generate_private_key(ec.SECP256R1())
+    ecdh_public_bytes = ecdh_private_key.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    signing_public_bytes = signing_private_key.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    encode = lambda value: base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+    store.create_review_device_bootstrap_token(
+        runner_id=actor["runner_id"], token="v0-bootstrap-token-0123456789abcdef",
+        created_at=now, expires_at=now + timedelta(minutes=10),
+    )
+    store.bootstrap_review_device(
+        runner_id=actor["runner_id"], token="v0-bootstrap-token-0123456789abcdef",
+        member_id=actor["actor_id"], device_id=device_id, request_id="1" * 32,
+        ecdh_public_key=encode(ecdh_public_bytes), signing_public_key=encode(signing_public_bytes),
+        created_at=now, expires_at=now + timedelta(minutes=20), actor_role="Owner",
+    )
+    run = WorkflowResult(
+        id="9" * 32, case_id="SUP-V0", status="awaiting_human",
+        provider_mode="demo", model_name="Synthetic", started_at=now.isoformat(),
+        elapsed_ms=0, source_snapshot_hash="a" * 64, approval_version=0,
+        score=9.2, rounds=1, candidate_count=1, category="Access",
+        urgency="normal", confidence=0.9, evidence=[], plan=[],
+        draft="Unedited awaiting_human draft.", reviewer_findings=[], stages=[],
+    )
+    store.save_run(run)
+    ticket = CaseRecord(
+        id="SUP-V0", title="Version zero case", requester="Synthetic user",
+        channel="email", created_at=now.isoformat(), priority="normal", category="Access",
+        status="Open", body="Initial body.", impact="One user",
+    )
+    expires_at = (now + timedelta(seconds=60)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    binding = ReviewEnvelopeBinding(
+        workspace_id=actor["workspace_id"], runner_id=actor["runner_id"],
+        member_id=actor["actor_id"], device_id=device_id, run_id=run.id,
+        approval_version=0, source_snapshot_hash=run.source_snapshot_hash,
+        request_id="3" * 32, expires_at=datetime.fromisoformat(expires_at),
+    )
+    der_signature = signing_private_key.sign(
+        canonical_associated_data(binding), ec.ECDSA(hashes.SHA256())
+    )
+    r_value, s_value = utils.decode_dss_signature(der_signature)
+    signature = encode(r_value.to_bytes(32, "big") + s_value.to_bytes(32, "big"))
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "_review_device_actor", lambda _request: dict(actor))
+    monkeypatch.setattr(main, "_load_active_case", lambda _case_id: ticket)
+    monkeypatch.setattr(main, "_require_current_ticket_snapshot", lambda *_args: _async_noop())
+    client = TestClient(main.app)
+
+    ok_resp = client.post("/api/review/envelopes", json={
+        "device_id": device_id, "run_id": run.id,
+        "approval_version": 0, "source_snapshot_hash": run.source_snapshot_hash,
+        "request_id": binding.request_id, "expires_at": expires_at,
+        "signature": signature,
+    })
+    assert ok_resp.status_code == 200, ok_resp.text
+    clear = decrypt_review_envelope_for_test(
+        browser_private_key=ecdh_private_key,
+        envelope=ok_resp.json()["envelope"],
+        expected_binding=binding,
+    )
+    assert clear["review"]["approval_version"] == 0
+
+    for bad_version in (-1, False, True):
+        bad_resp = client.post("/api/review/envelopes", json={
+            "device_id": device_id, "run_id": run.id,
+            "approval_version": bad_version,
+            "source_snapshot_hash": run.source_snapshot_hash,
+            "request_id": "4" * 32, "expires_at": expires_at,
+            "signature": signature,
+        })
+        assert bad_resp.status_code == 422
+
+
+def test_review_device_revoke_cross_member_matrix_and_bootstrap_conflict(
+    monkeypatch, tmp_path
+) -> None:
+    store = LocalStore(tmp_path / "device-revoke-matrix.sqlite3")
+    store.bind_runner_identity(_ACTOR["workspace_id"], _ACTOR["runner_id"])
+    now = datetime.now(UTC)
+    owner_actor = {**_ACTOR, "actor_id": "1" * 64, "role": "Owner"}
+    admin_actor = {**_ACTOR, "actor_id": "2" * 64, "role": "Admin"}
+    viewer_a = {**_ACTOR, "actor_id": "3" * 64, "role": "Viewer"}
+    viewer_b = {**_ACTOR, "actor_id": "4" * 64, "role": "Viewer"}
+
+    owner_dev = str(uuid4())
+    viewer_a_dev = str(uuid4())
+    viewer_b_dev = str(uuid4())
+    store.create_review_device_bootstrap_token(
+        runner_id=_ACTOR["runner_id"], token="matrix-bootstrap-token-0123456789abc",
+        created_at=now, expires_at=now + timedelta(minutes=10),
+    )
+    store.bootstrap_review_device(
+        runner_id=_ACTOR["runner_id"], token="matrix-bootstrap-token-0123456789abc",
+        member_id=owner_actor["actor_id"], device_id=owner_dev, request_id="1" * 32,
+        ecdh_public_key=_KEY, signing_public_key=_KEY,
+        created_at=now, expires_at=now + timedelta(minutes=10), actor_role="Owner",
+    )
+    for dev_id, mem_id, req_hex in (
+        (viewer_a_dev, viewer_a["actor_id"], "2" * 32),
+        (viewer_b_dev, viewer_b["actor_id"], "3" * 32),
+    ):
+        store.enroll_review_device(
+            runner_id=_ACTOR["runner_id"], member_id=mem_id,
+            device_id=dev_id, request_id=req_hex,
+            ecdh_public_key=_KEY, signing_public_key=_KEY,
+            created_at=now, expires_at=now + timedelta(minutes=10), actor_role="Viewer",
+        )
+        store.approve_review_device(
+            runner_id=_ACTOR["runner_id"], device_id=dev_id, request_id=req_hex,
+            approver_device_id=owner_dev, approver_member_id=owner_actor["actor_id"],
+            approver_role="Owner", now=now,
+        )
+
+    current_actor = {"value": viewer_a}
+    monkeypatch.setattr(main, "STATE_STORE", store)
+    monkeypatch.setattr(main, "_review_device_actor", lambda _request: dict(current_actor["value"]))
+    monkeypatch.setattr(main, "validate_review_device_public_key", lambda _key: None)
+    monkeypatch.setattr(main, "_verify_review_device_signature", lambda **_kwargs: None)
+    client = TestClient(main.app)
+
+    # Viewer A cannot revoke Viewer B's device -> 403
+    assert client.post(f"/api/review/devices/{viewer_b_dev}/revoke").status_code == 403
+    # Viewer A can revoke own device -> 200
+    own_revoke = client.post(f"/api/review/devices/{viewer_a_dev}/revoke")
+    assert own_revoke.status_code == 200
+    assert own_revoke.json()["device"]["status"] == "revoked"
+    # Admin can revoke Viewer B's device -> 200
+    current_actor["value"] = admin_actor
+    admin_revoke = client.post(f"/api/review/devices/{viewer_b_dev}/revoke")
+    assert admin_revoke.status_code == 200
+    assert admin_revoke.json()["device"]["status"] == "revoked"
+
+    # Bootstrap fails with 409 when an approved device already exists
+    current_actor["value"] = owner_actor
+    with pytest.raises(ValueError, match="already trusted"):
+        store.create_review_device_bootstrap_token(
+            runner_id=_ACTOR["runner_id"], token="matrix-bootstrap-token-second-0123456",
+            created_at=now, expires_at=now + timedelta(minutes=10),
+        )
+    second_boot = client.post(
+        "/api/review/devices/bootstrap",
+        json={
+            "device_id": str(uuid4()),
+            "request_id": "4" * 32,
+            "expires_at": _expiry(),
+            "ecdh_public_key": _KEY,
+            "signing_public_key": _KEY,
+            "signature": _SIGNATURE,
+            "token": "matrix-bootstrap-token-0123456789abc",
+        },
+    )
+    assert second_boot.status_code == 409

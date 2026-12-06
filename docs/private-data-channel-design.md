@@ -1,9 +1,9 @@
 # Private browser-to-runner data channel
 
-**Status:** Architecture proposal and implementation gate; no encrypted relay is implemented.
+**Status:** An experimental direct encrypted review path and opaque control-plane relay are implemented with local test coverage. The current crypto composition does not meet the maintained HPKE profile below and has not passed independent protocol or authenticated-browser review; it is not approved for real customer data.
 **Scope:** Private ticket, evidence, draft, review, approval, and runner-response payloads. This does not prevent a configured ITSM, knowledge provider, or model provider from receiving the data required for its explicitly configured work.
 
-An experimental direct browser-to-runner encrypted review-envelope path is now integrated; its current P-256/HKDF/AES-GCM composition does not meet the maintained HPKE profile below. It has no relay and has not passed authenticated browser or independent cryptographic review. Keep it experimental and do not treat this architecture proposal as implemented.
+The direct browser-to-runner encrypted review-envelope path and a separate opaque control-plane relay are integrated. The current P-256/HKDF/AES-GCM composition does not meet the maintained HPKE profile below. Local tests cover envelope binding, redaction, and relay handling, but authenticated-browser behavior and independent cryptographic review remain open. Keep it experimental and do not treat this architecture proposal as fully implemented.
 
 ## Security objective
 
@@ -85,4 +85,4 @@ Before choosing the pair for release, confirm maintainer support, license compat
 6. Tests prove no external write is performed without the existing human decision and separate publish action. The external ITSM/model/knowledge destination remains a separately disclosed recipient.
 7. Independent security review confirms key lifecycle, browser exposure, envelope authentication, replay handling, metadata leakage, recovery, and rotation before any private-mode launch.
 
-Until these gates pass, keep the relay disabled and use the existing loopback-only local mode with synthetic data. The current opt-in OIDC runner path is single-workspace and experimental; it is not proof of this design.
+Until these gates pass, restrict the experimental channel to synthetic data and do not describe it as production end-to-end encryption. The current opt-in OIDC runner path is single-workspace and experimental; it is not proof of this design.
