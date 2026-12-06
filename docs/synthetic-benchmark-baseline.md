@@ -299,6 +299,8 @@ This is a repeated synthetic local measurement, not a production capacity test. 
 
 The CI smoke harness also runs independent published synthetic workflows across two runner processes sharing the ephemeral PostgreSQL service. The current CI invocation uses 32 requests and eight HTTP clients. It records wall time, throughput, p50/p95/maximum request latency, HTTP status counts, and confirms each run stops at human review with zero model calls and zero public replies. The JSON summary is printed in the GitHub Actions log for the matching commit. The same harness supports a smaller local two-process check with `--sqlite`, but that is SQLite evidence and must not be presented as PostgreSQL performance.
 
+Latest observed CI run: [run 47614338747](https://github.com/Younsko/support-workflow-studio/actions/runs/47614338747), commit `089c149`, recorded 32/32 HTTP 201 responses across two runner processes: 12.31 runs/s over 2.599 seconds, p50 641.59 ms, p95 801.31 ms, maximum 801.72 ms. All 32 synthetic runs remained at human review; the harness observed zero external model calls and zero public replies. This single GitHub-hosted run is a reproducible smoke measurement, not a capacity limit or SLO.
+
 This CI measurement is a reproducible synthetic observation on a GitHub-hosted runner, not a maximum-concurrency search, production capacity guarantee, or SLO. Quote a measured value only alongside the matching Actions run and its runner configuration. It does not measure a live model, ITSM, knowledge service, customer network, hosted routing, or encrypted review relay.
 
 ## Node-event write reduction recheck (2026-12-02)

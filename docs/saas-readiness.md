@@ -12,7 +12,14 @@ See [the security threat model](threat-model.md) for the current trust boundarie
 - The packaged runner smoke test passed synthetic ticket intake, workflow validation/publish, draft generation, human approval, and a non-external publication simulation.
 - Compose configuration validation passed; Docker Desktop was unavailable, so no local container or live-Postgres run was performed. No JSM, Confluence, ServiceNow, or OIDC test tenant was configured.
 - The encrypted browser review and relay have local synthetic coverage but still lack authenticated-browser validation, an independent protocol review, and the maintained HPKE profile.
-- The full black-box suite is now included in the required `verify` GitHub Actions job so PostgreSQL-backed E2E cases run in CI; this new CI gate has not yet produced a run result.
+
+## Hosted CI verification checkpoint - 6 December 2026
+
+- [GitHub Actions run 47614338747](https://github.com/Younsko/support-workflow-studio/actions/runs/47614338747) passed on commit `089c149`.
+- Backend: 1,005 passed, 1 skipped, 1 warning against ephemeral PostgreSQL 17. E2E: 163 passed against that service. Frontend: 73 tests passed; localization, TypeScript, Vite, Ruff, and Python compilation passed.
+- Container checks passed for the synthetic runner flow, PostgreSQL persistence after restart, two PostgreSQL-backed runner processes, and the metadata-only control plane. Compose overlays passed for the runner, Postgres, Ollama, and control plane.
+- The two-runner synthetic load used 32 requests and eight clients: 12.31 runs/s, p50 642 ms, p95 801 ms; all 32 requests returned 201, all runs stopped at human review, and there were zero external model calls or public replies. This is a small CI observation, not a capacity or SLO claim.
+- Live JSM/Confluence, ServiceNow, OIDC, authenticated-browser review, customer deployment recovery, and external model-provider behavior remain unverified. The private review path still needs independent protocol review and the maintained HPKE profile.
 
 ## Current product boundary
 
